@@ -1,0 +1,428 @@
+import { generateRemediationGuidance, AiEngineConfig } from '@prooflayer/ai-engine';
+import { Prisma, prisma } from '@prooflayer/database';
+import { deduplicateNormalizedFindings, NormalizedFinding } from '@prooflayer/findings';
+import { calculateSecurityPosture } from '@prooflayer/risk-engine';
+import {
+  runGitleaksAdapter,
+  runLivePassiveInspector,
+  runOsvScannerAdapter,
+  runOwaspZapAdapter,
+  runProoflayerStaticAdapter,
+  runSemgrepAdapter,
+  runTrivyAdapter,
+  ScannerRunResult,
+} from '@prooflayer/scanner-adapters';
+import {
+  cloneGitHubRepository,
+  createIsolatedWorkspace,
+  detectTechStack,
+  extractZipSafely,
+} from '@prooflayer/scanner-core';
+import { AssessmentType, Confidence, FindingStatus, Severity } from '@prooflayer/shared';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { downloadArtifactBytes } from './artifact-loader.js';
+
+export interface ScanJobPayload {
+  scanId: string;
+  projectId: string;
+  organizationId: string;
+  kind: 'source' | 'live';
+  scanners?: string[];
+  enableAiEnrichment: boolean;
+  maxPages?: number;
+}
+
+function getAiConfig(): AiEngineConfig {
+  return {
+    provider: process.env.AI_PROVIDER,
+    apiKey: process.env.AI_API_KEY,
+    model: process.env.AI_MODEL,
+    baseUrl: process.env.AI_BASE_URL,
+    timeoutMs: Number(process.env.AI_TIMEOUT_MS ?? 25_000),
+    maxTokens: Number(process.env.AI_MAX_TOKENS ?? 1400),
+  };
+}
+
+const SEVERITY_RANK: Record<Severity, number> = {
+  CRITICAL: 1,
+  HIGH: 2,
+  MEDIUM: 3,
+  LOW: 4,
+  INFO: 5,
+};
+
+export async function processScanJob(payload: ScanJobPayload): Promise<void> {
+  const scan = await prisma.scan.findUnique({
+    where: { id: payload.scanId },
+    include: {
+      project: true,
+      target: {
+        include: {
+          authorizations: {
+            where: { revokedAt: null, expiresAt: { gt: new Date() }, confirmedOwnership: true },
+          },
+        },
+      },
+    },
+  });
+
+  if (!scan || scan.status === 'CANCELLED') {
+    return;
+  }
+
+  await prisma.scan.update({
+    where: { id: scan.id },
+    data: { status: 'PREPARING', startedAt: new Date() },
+  });
+
+  const workspace = await createIsolatedWorkspace(`pl-${scan.id}-`);
+  const warnings: string[] = [];
+  let scannerResults: ScannerRunResult[] = [];
+  let detectedStack: unknown = scan.project.detectedStack ?? undefined;
+  let commitSha = scan.commitSha;
+  let branch = scan.branch;
+
+  try {
+    if (payload.kind === 'source') {
+      if (scan.sourceType === 'GITHUB') {
+        const repoUrl = scan.project.repositoryUrl;
+        if (!repoUrl) throw new Error('Missing repository URL on project');
+        const clone = await cloneGitHubRepository({
+          repositoryUrl: repoUrl,
+          branch: scan.branch ?? scan.project.defaultBranch,
+          destDir: workspace.sourceDir,
+        });
+        commitSha = clone.commitSha;
+        branch = clone.branch;
+      } else if (scan.sourceType === 'ZIP_UPLOAD' || scan.sourceType === 'CLI') {
+        if (!scan.artifactKey) throw new Error('Missing artifactKey for uploaded archive');
+        const bytes = await downloadArtifactBytes(scan.artifactKey);
+        const zipPath = join(workspace.rootDir, 'input.zip');
+        await writeFile(zipPath, bytes, { mode: 0o600 });
+        const extractStats = await extractZipSafely(zipPath, workspace.sourceDir, {
+          maxCompressedBytes: Number(process.env.MAX_UPLOAD_SIZE_MB ?? 50) * 1024 * 1024,
+          maxUncompressedBytes: Number(process.env.MAX_ARCHIVE_UNCOMPRESSED_MB ?? 200) * 1024 * 1024,
+          maxFiles: Number(process.env.MAX_ARCHIVE_FILES ?? 5000),
+          maxDepth: Number(process.env.MAX_ARCHIVE_DEPTH ?? 12),
+        });
+        if (extractStats.skippedEntries.length > 0) {
+          warnings.push(`Skipped ${extractStats.skippedEntries.length} vendor/git entries during extraction.`);
+        }
+      }
+
+      detectedStack = await detectTechStack(workspace.sourceDir);
+      await prisma.project.update({
+        where: { id: scan.projectId },
+        data: { detectedStack: detectedStack as Prisma.InputJsonValue },
+      });
+
+      await prisma.scan.update({
+        where: { id: scan.id },
+        data: {
+          status: 'SCANNING',
+          commitSha,
+          branch,
+          detectedStack: detectedStack as Prisma.InputJsonValue,
+        },
+      });
+
+      const requested = new Set(
+        payload.scanners && payload.scanners.length > 0
+          ? payload.scanners
+          : ['prooflayer-static', 'semgrep', 'gitleaks', 'osv-scanner', 'trivy'],
+      );
+
+      const runnerMap: Record<string, () => Promise<ScannerRunResult>> = {
+        'prooflayer-static': () => runProoflayerStaticAdapter({ sourceDir: workspace.sourceDir }),
+        semgrep: () => runSemgrepAdapter({ sourceDir: workspace.sourceDir }),
+        gitleaks: () => runGitleaksAdapter({ sourceDir: workspace.sourceDir }),
+        'osv-scanner': () => runOsvScannerAdapter({ sourceDir: workspace.sourceDir }),
+        trivy: () => runTrivyAdapter({ sourceDir: workspace.sourceDir }),
+      };
+
+      const tasks = Array.from(requested)
+        .filter((name) => runnerMap[name])
+        .map((name) => runnerMap[name]!());
+
+      scannerResults = await Promise.all(tasks);
+    } else {
+      // Live Assessment Pipeline
+      if (!scan.target) throw new Error('Live target record not found');
+
+      if (
+        (scan.assessmentType === 'LIVE_CONTROLLED_DAST' || scan.assessmentType === 'LIVE_AUTHENTICATED') &&
+        (scan.target.verificationStatus !== 'VERIFIED' ||
+          !scan.target.authorizations.some((a) => a.assessmentLevel === scan.assessmentType))
+      ) {
+        throw new Error('Live assessment blocked: ownership verification and active authorization required');
+      }
+
+      await prisma.scan.update({
+        where: { id: scan.id },
+        data: { status: 'SCANNING' },
+      });
+
+      const liveCtx = {
+        targetUrl: scan.target.url,
+        assessmentType: scan.assessmentType as AssessmentType,
+        allowedPaths: scan.target.allowedPaths,
+        excludedPaths: scan.target.excludedPaths,
+        maxPages: payload.maxPages ?? Number(process.env.LIVE_SCAN_MAX_PAGES ?? 25),
+        requestsPerSecond: scan.target.requestsPerSecond,
+        timeoutMs: Number(process.env.LIVE_SCAN_TIMEOUT_MS ?? 25_000),
+        zapApiUrl: process.env.ZAP_API_URL,
+        zapApiKey: process.env.ZAP_API_KEY,
+      };
+
+      const passiveResult = await runLivePassiveInspector(liveCtx);
+      const zapResult = await runOwaspZapAdapter(liveCtx);
+      scannerResults = [passiveResult, zapResult];
+
+      await prisma.scanAssessment.create({
+        data: {
+          scanId: scan.id,
+          assessmentType: scan.assessmentType,
+          scopeDescription: `Target ${scan.target.url} (rate limit ${scan.target.requestsPerSecond} req/s)`,
+          pagesDiscovered: passiveResult.metadata?.pagesDiscovered ?? 0,
+          endpointsTested: passiveResult.metadata?.endpointsTested ?? 0,
+          limitations:
+            'External live assessment inspects observable HTTP/TLS responses and public endpoints. It cannot inspect internal source code or prove inaccessible backend authorization logic is secure.',
+        },
+      });
+    }
+
+    // Persist scanner executions
+    for (const res of scannerResults) {
+      await prisma.scannerExecution.create({
+        data: {
+          scanId: scan.id,
+          scannerName: res.scannerName,
+          scannerVersion: res.scannerVersion,
+          status: res.status,
+          findingsCount: res.findings.length,
+          durationMs: res.durationMs,
+          diagnostic: res.diagnostic ?? null,
+        },
+      });
+      if (res.status === 'UNAVAILABLE' && res.diagnostic) {
+        warnings.push(`${res.scannerName}: ${res.diagnostic}`);
+      }
+    }
+
+    // Normalize & deduplicate findings across scanners
+    const rawCombined: NormalizedFinding[] = scannerResults.flatMap((r) => r.findings);
+    const normalized = deduplicateNormalizedFindings(rawCombined);
+
+    await prisma.scan.update({
+      where: { id: scan.id },
+      data: { status: 'ANALYZING' },
+    });
+
+    const seenFingerprints = new Set<string>();
+    const aiConfig = getAiConfig();
+    let aiEnrichedCount = 0;
+
+    for (const item of normalized) {
+      seenFingerprints.add(item.fingerprint);
+
+      const issue = await prisma.securityIssue.upsert({
+        where: {
+          projectId_fingerprint: {
+            projectId: scan.projectId,
+            fingerprint: item.fingerprint,
+          },
+        },
+        update: {
+          lastDetectedAt: new Date(),
+          severity: item.severity,
+          confidence: item.confidence,
+          lineStart: item.lineStart ?? null,
+          lineEnd: item.lineEnd ?? null,
+          // If an issue was marked FIXED_PENDING_VERIFICATION and came back, reopen it!
+          ...(await (async () => {
+            const cur = await prisma.securityIssue.findUnique({
+              where: { projectId_fingerprint: { projectId: scan.projectId, fingerprint: item.fingerprint } },
+              select: { status: true },
+            });
+            return cur?.status === 'FIXED_PENDING_VERIFICATION' || cur?.status === 'VERIFIED_FIXED'
+              ? { status: 'OPEN' as const }
+              : {};
+          })()),
+        },
+        create: {
+          projectId: scan.projectId,
+          fingerprint: item.fingerprint,
+          title: item.title,
+          description: item.description,
+          severity: item.severity,
+          confidence: item.confidence,
+          classification: item.classification,
+          category: item.category,
+          scannerSource: item.scannerSource,
+          ruleId: item.ruleId,
+          cweId: item.cweId ?? null,
+          owaspCategory: item.owaspCategory ?? null,
+          filePath: item.filePath ?? null,
+          lineStart: item.lineStart ?? null,
+          lineEnd: item.lineEnd ?? null,
+          url: item.url ?? null,
+          endpoint: item.endpoint ?? null,
+          httpMethod: item.httpMethod ?? null,
+          status: 'OPEN',
+        },
+      });
+
+      const occurrence = await prisma.findingOccurrence.create({
+        data: {
+          scanId: scan.id,
+          issueId: issue.id,
+          severity: item.severity,
+          confidence: item.confidence,
+          filePath: item.filePath ?? null,
+          lineStart: item.lineStart ?? null,
+          lineEnd: item.lineEnd ?? null,
+          url: item.url ?? null,
+          endpoint: item.endpoint ?? null,
+        },
+      });
+
+      await prisma.findingEvidence.create({
+        data: {
+          occurrenceId: occurrence.id,
+          scannerSource: item.scannerSource,
+          scannerVersion: item.scannerVersion,
+          evidenceText: item.evidenceRedacted,
+          codeSnippet: item.codeSnippetRedacted ?? null,
+          technicalImpact: item.technicalImpact,
+        },
+      });
+
+      // Generate AI remediation (or deterministic grounded fallback) if missing
+      const existingAi = await prisma.aiRemediation.findUnique({ where: { issueId: issue.id } });
+      if (!existingAi && payload.enableAiEnrichment && aiEnrichedCount < 20) {
+        aiEnrichedCount += 1;
+        const guidance = await generateRemediationGuidance(item, aiConfig, detectedStack);
+        await prisma.aiRemediation.create({
+          data: {
+            issueId: issue.id,
+            provider: guidance.provider,
+            model: guidance.model,
+            isDeterministicFallback: guidance.isDeterministicFallback,
+            summary: guidance.output.summary,
+            plainEnglish: guidance.output.plainEnglish,
+            technicalExplanation: guidance.output.technicalExplanation,
+            businessImpact: guidance.output.businessImpact,
+            recommendedSeverity: guidance.output.recommendedSeverity,
+            confidenceNote: guidance.output.confidenceNote,
+            remediationSteps: guidance.output.remediationSteps as Prisma.InputJsonValue,
+            codeExample: guidance.output.codeExample ?? null,
+            verificationSteps: guidance.output.verificationSteps as Prisma.InputJsonValue,
+            references: guidance.output.references as Prisma.InputJsonValue,
+            promptTokens: guidance.promptTokens,
+            completionTokens: guidance.completionTokens,
+            estimatedCostUsd: guidance.estimatedCostUsd,
+          },
+        });
+      }
+
+      // Ensure remediation checklist task exists for open issue
+      const existingTask = await prisma.checklistItem.findFirst({
+        where: { projectId: scan.projectId, issueId: issue.id },
+      });
+      if (!existingTask) {
+        await prisma.checklistItem.create({
+          data: {
+            projectId: scan.projectId,
+            issueId: issue.id,
+            title: `Remediate: ${item.title}`,
+            description: item.defaultRemediation,
+            priorityRank: SEVERITY_RANK[item.severity] * 10,
+          },
+        });
+      }
+    }
+
+    // Verify fixes: issues previously marked FIXED_PENDING_VERIFICATION in matching scope that did not recur
+    const isSource = payload.kind === 'source';
+    const pendingVerification = await prisma.securityIssue.findMany({
+      where: {
+        projectId: scan.projectId,
+        status: 'FIXED_PENDING_VERIFICATION',
+        category: isSource
+          ? { in: ['AUTH_AUTHZ', 'API_SECURITY', 'DATABASE_SECURITY', 'SECRETS_ENV', 'DEPENDENCIES', 'INFRA_CONFIG', 'FRONTEND_SECURITY'] }
+          : { in: ['LIVE_TLS_TRANSPORT', 'LIVE_HEADERS_COOKIES', 'LIVE_EXPOSURE', 'LIVE_DAST'] },
+      },
+    });
+
+    let verifiedFixedCount = 0;
+    for (const pending of pendingVerification) {
+      if (!seenFingerprints.has(pending.fingerprint)) {
+        await prisma.securityIssue.update({
+          where: { id: pending.id },
+          data: { status: 'VERIFIED_FIXED' },
+        });
+        verifiedFixedCount += 1;
+      }
+    }
+
+    // Compute explainable security posture score across project's issues
+    const allProjectIssues = await prisma.securityIssue.findMany({
+      where: { projectId: scan.projectId },
+      select: { severity: true, confidence: true, status: true },
+    });
+
+    const posture = calculateSecurityPosture(
+      allProjectIssues.map((i) => ({
+        severity: i.severity as Severity,
+        confidence: i.confidence as Confidence,
+        status: i.status as FindingStatus,
+      })),
+      scan.assessmentType as AssessmentType,
+    );
+
+    const criticalOrHighCount = normalized.filter(
+      (f) => f.severity === 'CRITICAL' || f.severity === 'HIGH',
+    ).length;
+
+    await prisma.scan.update({
+      where: { id: scan.id },
+      data: {
+        status: 'COMPLETED',
+        postureScore: posture.score,
+        postureGrade: posture.grade,
+        postureBreakdown: posture as unknown as Prisma.InputJsonValue,
+        coverageDisclosure: posture.coverageDisclosure,
+        warnings,
+        completedAt: new Date(),
+        aiSummary: {
+          aiConfigured: Boolean(aiConfig.provider && aiConfig.apiKey),
+          enrichedIssues: aiEnrichedCount,
+          verifiedFixedOnRescan: verifiedFixedCount,
+        } as Prisma.InputJsonValue,
+      },
+    });
+
+    await prisma.notification.create({
+      data: {
+        organizationId: payload.organizationId,
+        title: `Scan completed: ${scan.project.name}`,
+        message: `${normalized.length} findings (${criticalOrHighCount} Critical/High). Posture score: ${posture.score}/100 (Grade ${posture.grade}).`,
+        severity: criticalOrHighCount > 0 ? 'warning' : 'info',
+      },
+    });
+  } catch (err) {
+    await prisma.scan.update({
+      where: { id: scan.id },
+      data: {
+        status: 'FAILED',
+        errorMessage: err instanceof Error ? err.message : String(err),
+        warnings,
+        completedAt: new Date(),
+      },
+    });
+  } finally {
+    await workspace.cleanup();
+  }
+}
+

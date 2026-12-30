@@ -1,0 +1,23 @@
+FROM node:22-alpine AS base
+RUN corepack enable && corepack prepare pnpm@9.1.4 --activate
+WORKDIR /app
+
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml* tsconfig.base.json ./
+COPY packages/ ./packages/
+COPY apps/api/ ./apps/api/
+
+RUN pnpm install --frozen-lockfile || pnpm install
+RUN pnpm --filter @prooflayer/database db:generate
+RUN pnpm --filter @prooflayer/api... build
+
+FROM node:22-alpine AS runner
+RUN npm install -g pnpm@9.1.4 \
+    && addgroup -S prooflayer && adduser -S prooflayer -G prooflayer
+WORKDIR /app
+ENV NODE_ENV=production
+
+COPY --from=base /app ./
+USER prooflayer
+EXPOSE 4100
+CMD ["node", "apps/api/dist/main.js"]
+

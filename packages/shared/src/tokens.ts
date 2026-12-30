@@ -1,0 +1,71 @@
+export const PROOFLAYER_BRAND = {
+  name: 'Prooflayer',
+  wordmark: 'prooflayer',
+  tagline: "Know what's vulnerable. Know how to fix it.",
+  description: 'Application security intelligence for modern developers.',
+} as const;
+
+export const PROOFLAYER_TOKENS = {
+  colors: {
+    brand: {
+      deepCharcoal: '#101418',
+      surfaceCharcoal: '#171D22',
+      graphite: '#222A30',
+      warmOffWhite: '#F4F5F2',
+      pureWhite: '#FFFFFF',
+      mutedSlate: '#879198',
+      electricLime: '#D8F36A',
+      softLime: '#E7F7AD',
+      mutedGreen: '#73965B',
+      neutralGrey: '#A5ADB2',
+      borderGrey: '#DDE1DD',
+    },
+    dark: {
+      bgPrimary: '#101418',
+      bgElevated: '#171D22',
+      bgSubtle: '#1D242B',
+      border: '#222A30',
+      borderStrong: '#2F3A42',
+      textPrimary: '#F4F5F2',
+      textSecondary: '#879198',
+      textMuted: '#636D75',
+      accent: '#D8F36A',
+      accentText: '#101418',
+      accentSubtle: 'rgba(216, 243, 106, 0.12)',
+    },
+    light: {
+      bgPrimary: '#F4F5F2',
+      bgElevated: '#FFFFFF',
+      bgSubtle: '#EBEDE8',
+      border: '#DDE1DD',
+      borderStrong: '#C5CBC5',
+      textPrimary: '#101418',
+      textSecondary: '#545E65',
+      textMuted: '#879198',
+      accent: '#D8F36A',
+      accentText: '#101418',
+      accentReadable: '#4B6318',
+      accentSubtle: '#E7F7AD',
+    },
+    semantic: {
+      critical: { hex: '#C94A4A', bgDark: 'rgba(201, 74, 74, 0.14)', bgLight: 'rgba(201, 74, 74, 0.10)', textDark: '#E57C7C', textLight: '#9C2F2F' },
+      high: { hex: '#C96E42', bgDark: 'rgba(201, 110, 66, 0.14)', bgLight: 'rgba(201, 110, 66, 0.10)', textDark: '#E49067', textLight: '#9D4A22' },
+      medium: { hex: '#B89038', bgDark: 'rgba(184, 144, 56, 0.14)', bgLight: 'rgba(184, 144, 56, 0.12)', textDark: '#D4B05E', textLight: '#85641A' },
+      low: { hex: '#5D7D95', bgDark: 'rgba(93, 125, 149, 0.16)', bgLight: 'rgba(93, 125, 149, 0.12)', textDark: '#8AA9C0', textLight: '#3D5B72' },
+      info: { hex: '#879198', bgDark: 'rgba(135, 145, 152, 0.14)', bgLight: 'rgba(135, 145, 152, 0.12)', textDark: '#A5ADB2', textLight: '#545E65' },
+      resolved: { hex: '#73965B', bgDark: 'rgba(115, 150, 91, 0.16)', bgLight: 'rgba(115, 150, 91, 0.14)', textDark: '#94B87C', textLight: '#496835' },
+    },
+  },
+  typography: {
+    fontHeading: 'var(--font-geist), "Geist", -apple-system, BlinkMacSystemFont, sans-serif',
+    fontBody: 'var(--font-inter), "Inter", -apple-system, BlinkMacSystemFont, sans-serif',
+    fontMono: 'var(--font-mono), "JetBrains Mono", ui-monospace, SFMono-Regular, monospace',
+  },
+  radii: {
+    sm: '4px',
+    md: '6px',
+    lg: '8px',
+    xl: '12px',
+  },
+} as const;
+

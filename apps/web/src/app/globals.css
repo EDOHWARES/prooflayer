@@ -1,0 +1,82 @@
+@import '../styles/tokens.css';
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body {
+    background-color: var(--pl-bg-primary);
+    color: var(--pl-text-primary);
+    font-family: var(--font-inter), 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+    font-family: var(--font-geist), 'Geist', -apple-system, BlinkMacSystemFont, sans-serif;
+    letter-spacing: -0.02em;
+  }
+
+  code, pre, kbd {
+    font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, monospace;
+  }
+
+  *:focus-visible {
+    outline: 2px solid var(--pl-accent);
+    outline-offset: 2px;
+  }
+}
+
+.pl-panel {
+  background-color: var(--pl-bg-elevated);
+  border: 1px solid var(--pl-border);
+  border-radius: 8px;
+}
+
+.pl-btn-primary {
+  background-color: var(--pl-accent);
+  color: var(--pl-accent-text);
+  font-weight: 500;
+  border-radius: 6px;
+  transition: background-color 150ms ease, transform 100ms ease;
+}
+
+.pl-btn-primary:hover:not(:disabled) {
+  background-color: var(--pl-accent-hover);
+}
+
+.pl-btn-primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.pl-btn-secondary {
+  background-color: var(--pl-bg-subtle);
+  color: var(--pl-text-primary);
+  border: 1px solid var(--pl-border);
+  border-radius: 6px;
+  font-weight: 500;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.pl-btn-secondary:hover:not(:disabled) {
+  border-color: var(--pl-border-strong);
+}
+
+.pl-input {
+  background-color: var(--pl-bg-primary);
+  color: var(--pl-text-primary);
+  border: 1px solid var(--pl-border);
+  border-radius: 6px;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.875rem;
+  width: 100%;
+  transition: border-color 150ms ease;
+}
+
+.pl-input:focus {
+  border-color: var(--pl-accent);
+  outline: none;
+}
+

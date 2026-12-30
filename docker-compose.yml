@@ -1,0 +1,195 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: prooflayer-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-prooflayer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-prooflayer_dev_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-prooflayer}
+    ports:
+      - "5442:5432"
+    volumes:
+      - prooflayer_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U prooflayer -d prooflayer"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: prooflayer-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6389:6379"
+    volumes:
+      - prooflayer_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  minio:
+    image: ${MINIO_IMAGE:-cgr.dev/chainguard/minio:latest}
+    container_name: prooflayer-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-prooflayer_minio}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-prooflayer_minio_secret_dev}
+    ports:
+      - "9010:9000"
+      - "9011:9001"
+    volumes:
+      - prooflayer_miniodata:/data
+
+  migrate:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.api
+    container_name: prooflayer-migrate
+    restart: "no"
+    command: ["pnpm", "--filter", "@prooflayer/database", "db:migrate"]
+    environment:
+      DATABASE_URL: "postgresql://${POSTGRES_USER:-prooflayer}:${POSTGRES_PASSWORD:-prooflayer_dev_secret}@postgres:5432/${POSTGRES_DB:-prooflayer}?schema=public"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.api
+    container_name: prooflayer-api
+    restart: unless-stopped
+    ports:
+      - "4100:4100"
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: "postgresql://${POSTGRES_USER:-prooflayer}:${POSTGRES_PASSWORD:-prooflayer_dev_secret}@postgres:5432/${POSTGRES_DB:-prooflayer}?schema=public"
+      REDIS_URL: "redis://redis:6379"
+      S3_ENDPOINT: "http://minio:9000"
+      S3_REGION: "${S3_REGION:-us-east-1}"
+      S3_BUCKET: "${S3_BUCKET:-prooflayer-artifacts}"
+      S3_ACCESS_KEY: "${S3_ACCESS_KEY:-prooflayer_minio}"
+      S3_SECRET_KEY: "${S3_SECRET_KEY:-prooflayer_minio_secret_dev}"
+      S3_FORCE_PATH_STYLE: "true"
+      API_PORT: "4100"
+      API_HOST: "0.0.0.0"
+      APP_URL: "${APP_URL:-http://localhost:3100}"
+      API_PUBLIC_URL: "${API_PUBLIC_URL:-http://localhost:4100}"
+      JWT_SECRET: "${JWT_SECRET:-change-me-in-production-32-bytes-minimum-secret-key}"
+      JWT_EXPIRES_IN: "${JWT_EXPIRES_IN:-7d}"
+      ENCRYPTION_KEY: "${ENCRYPTION_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}"
+      MAX_UPLOAD_SIZE_MB: "${MAX_UPLOAD_SIZE_MB:-50}"
+      MAX_ARCHIVE_FILES: "${MAX_ARCHIVE_FILES:-5000}"
+      MAX_ARCHIVE_UNCOMPRESSED_MB: "${MAX_ARCHIVE_UNCOMPRESSED_MB:-200}"
+      MAX_ARCHIVE_DEPTH: "${MAX_ARCHIVE_DEPTH:-12}"
+      DEFAULT_RETENTION_DAYS: "${DEFAULT_RETENTION_DAYS:-30}"
+      GITHUB_CLIENT_ID: "${GITHUB_CLIENT_ID:-}"
+      GITHUB_CLIENT_SECRET: "${GITHUB_CLIENT_SECRET:-}"
+      GITHUB_CALLBACK_URL: "${GITHUB_CALLBACK_URL:-http://localhost:3100/api/auth/github/callback}"
+      AI_PROVIDER: "${AI_PROVIDER:-}"
+      AI_API_KEY: "${AI_API_KEY:-}"
+      AI_MODEL: "${AI_MODEL:-}"
+      AI_BASE_URL: "${AI_BASE_URL:-}"
+      AI_TIMEOUT_MS: "${AI_TIMEOUT_MS:-30000}"
+      AI_MAX_TOKENS: "${AI_MAX_TOKENS:-1800}"
+      ZAP_API_URL: "${ZAP_API_URL:-}"
+      ZAP_API_KEY: "${ZAP_API_KEY:-}"
+      SMTP_HOST: "${SMTP_HOST:-}"
+      SMTP_PORT: "${SMTP_PORT:-1025}"
+      SMTP_USER: "${SMTP_USER:-}"
+      SMTP_PASS: "${SMTP_PASS:-}"
+      SMTP_FROM: "${SMTP_FROM:-security@prooflayer.local}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4100/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  worker:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.worker
+    container_name: prooflayer-worker
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: "postgresql://${POSTGRES_USER:-prooflayer}:${POSTGRES_PASSWORD:-prooflayer_dev_secret}@postgres:5432/${POSTGRES_DB:-prooflayer}?schema=public"
+      REDIS_URL: "redis://redis:6379"
+      S3_ENDPOINT: "http://minio:9000"
+      S3_REGION: "${S3_REGION:-us-east-1}"
+      S3_BUCKET: "${S3_BUCKET:-prooflayer-artifacts}"
+      S3_ACCESS_KEY: "${S3_ACCESS_KEY:-prooflayer_minio}"
+      S3_SECRET_KEY: "${S3_SECRET_KEY:-prooflayer_minio_secret_dev}"
+      S3_FORCE_PATH_STYLE: "true"
+      MAX_UPLOAD_SIZE_MB: "${MAX_UPLOAD_SIZE_MB:-50}"
+      MAX_ARCHIVE_FILES: "${MAX_ARCHIVE_FILES:-5000}"
+      MAX_ARCHIVE_UNCOMPRESSED_MB: "${MAX_ARCHIVE_UNCOMPRESSED_MB:-200}"
+      MAX_ARCHIVE_DEPTH: "${MAX_ARCHIVE_DEPTH:-12}"
+      DEFAULT_RETENTION_DAYS: "${DEFAULT_RETENTION_DAYS:-30}"
+      AI_PROVIDER: "${AI_PROVIDER:-}"
+      AI_API_KEY: "${AI_API_KEY:-}"
+      AI_MODEL: "${AI_MODEL:-}"
+      AI_BASE_URL: "${AI_BASE_URL:-}"
+      AI_TIMEOUT_MS: "${AI_TIMEOUT_MS:-30000}"
+      AI_MAX_TOKENS: "${AI_MAX_TOKENS:-1800}"
+      ZAP_API_URL: "${ZAP_API_URL:-}"
+      ZAP_API_KEY: "${ZAP_API_KEY:-}"
+      LIVE_SCAN_TIMEOUT_MS: "${LIVE_SCAN_TIMEOUT_MS:-25000}"
+      LIVE_SCAN_MAX_PAGES: "${LIVE_SCAN_MAX_PAGES:-30}"
+      SCANNER_EXECUTION_MODE: "${SCANNER_EXECUTION_MODE:-local}"
+      SCANNER_TIMEOUT_MS: "${SCANNER_TIMEOUT_MS:-120000}"
+      SCANNER_DOCKER_IMAGE: "${SCANNER_DOCKER_IMAGE:-prooflayer/scanners:latest}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+      migrate:
+        condition: service_completed_successfully
+
+  web:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.web
+    container_name: prooflayer-web
+    restart: unless-stopped
+    ports:
+      - "3100:3100"
+    environment:
+      NODE_ENV: production
+      NEXT_PUBLIC_API_URL: "${NEXT_PUBLIC_API_URL:-http://localhost:4100}"
+      NEXT_PUBLIC_APP_URL: "${NEXT_PUBLIC_APP_URL:-http://localhost:3100}"
+    depends_on:
+      api:
+        condition: service_healthy
+
+  zap:
+    image: ghcr.io/zaproxy/zaproxy:stable
+    container_name: prooflayer-zap
+    profiles: ["dast"]
+    command: ["zap.sh", "-daemon", "-host", "0.0.0.0", "-port", "8080", "-config", "api.addrs.addr.name=.*", "-config", "api.addrs.addr.regex=true", "-config", "api.disablekey=true"]
+    ports:
+      - "8090:8080"
+
+volumes:
+  prooflayer_pgdata:
+  prooflayer_redisdata:
+  prooflayer_miniodata:
+
