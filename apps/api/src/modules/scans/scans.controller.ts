@@ -14,12 +14,18 @@ import {
 } from '@nestjs/common';
 import { prisma } from '@prooflayer/database';
 import { compareScanSnapshots } from '@prooflayer/findings';
+import {
+  getRepositoryMetadata,
+  listRepositoryBranches,
+  parseGitHubRepositoryUrl,
+} from '@prooflayer/scanner-core';
 import { TriggerLiveScanSchema, TriggerSourceScanSchema } from '@prooflayer/shared';
 import type { Response } from 'express';
 import PDFDocument from 'pdfkit';
 import { z } from 'zod';
 import { AuditService } from '../../common/audit.service.js';
 import { AuthenticatedRequest, AuthGuard, RequireRoles, RolesGuard } from '../../common/auth.guard.js';
+import { GitHubInstallationService } from '../../common/github-installation.service.js';
 import { QueueService } from '../../common/queue.service.js';
 import { ZodValidationPipe } from '../../common/zod.pipe.js';
 
@@ -29,6 +35,7 @@ export class ScansController {
   constructor(
     private readonly queue: QueueService,
     private readonly audit: AuditService,
+    private readonly installations: GitHubInstallationService,
   ) {}
 
   @Post('source')
@@ -42,10 +49,42 @@ export class ScansController {
     });
     if (!project) throw new NotFoundException('Project not found');
 
+    let repoUrl: string | undefined;
+    let branch = body.branch || project.defaultBranch;
+    let installationId: string | undefined;
+
     if (body.sourceType === 'GITHUB') {
-      const repoUrl = body.repositoryUrl || project.repositoryUrl;
+      repoUrl = body.repositoryUrl || project.repositoryUrl || undefined;
       if (!repoUrl || !repoUrl.startsWith('https://github.com/')) {
         throw new BadRequestException('A valid https://github.com/ repository URL is required');
+      }
+      const parsed = parseGitHubRepositoryUrl(repoUrl);
+      if (!parsed) throw new BadRequestException('A valid https://github.com/ repository URL is required');
+
+      if (body.installationId) {
+        // Connected flow: confirm installation belongs to this org AND can access the
+        // exact repository/branch before scheduling. Never mint a token for arbitrary repos.
+        installationId = body.installationId;
+        const accessToken = await this.installations.resolveAccessToken(
+          installationId,
+          req.auth!.organizationId,
+        );
+        try {
+          const [metadata, branches] = await Promise.all([
+            getRepositoryMetadata(accessToken, parsed.owner, parsed.repo),
+            listRepositoryBranches(accessToken, parsed.owner, parsed.repo),
+          ]);
+          const matchingBranch = branches.find((b) => b.name === branch);
+          if (!matchingBranch) {
+            throw new BadRequestException(`Branch "${branch}" was not found in the selected repository.`);
+          }
+          branch = matchingBranch.name;
+          // Keep the canonical HTTPS URL confirmed by the installation.
+          repoUrl = `https://github.com/${metadata.full_name}`;
+        } catch (err) {
+          if (err instanceof BadRequestException) throw err;
+          return this.installations.translateApiError(err);
+        }
       }
     }
 
@@ -60,8 +99,10 @@ export class ScansController {
         sourceType: body.sourceType,
         assessmentType: 'SOURCE_CODE',
         status: 'QUEUED',
-        branch: body.branch || project.defaultBranch,
+        branch,
         commitSha: body.commitSha || null,
+        repositoryUrl: repoUrl ?? null,
+        installationId: installationId ?? null,
         artifactKey: body.artifactKey || null,
       },
     });
@@ -81,7 +122,7 @@ export class ScansController {
       action: 'SOURCE_SCAN_TRIGGERED',
       resourceType: 'Scan',
       resourceId: scan.id,
-      metadata: { sourceType: body.sourceType, queued: q.queued },
+      metadata: { sourceType: body.sourceType, queued: q.queued, installationId: installationId ?? null },
     });
 
     return { scan, queued: q.queued, jobId: q.jobId };

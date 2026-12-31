@@ -119,9 +119,14 @@ export const UpdateProjectSchema = CreateProjectSchema.partial();
 export const TriggerSourceScanSchema = z.object({
   projectId: z.string().min(1),
   sourceType: z.enum(['GITHUB', 'ZIP_UPLOAD', 'CLI']),
-  repositoryUrl: z.string().url().optional(),
+  repositoryUrl: z
+    .string()
+    .url()
+    .refine((u) => u.startsWith('https://github.com/'), 'Must be an HTTPS GitHub repository URL')
+    .optional(),
   branch: z.string().min(1).max(100).optional(),
   commitSha: z.string().max(64).optional(),
+  installationId: z.string().min(1).max(64).optional(),
   artifactKey: z.string().min(1).max(512).optional(),
   enableAiEnrichment: z.boolean().default(true),
   scanners: z

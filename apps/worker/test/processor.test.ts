@@ -1,10 +1,17 @@
 import { normalizeFinding } from '@prooflayer/findings';
+import { cloneGitHubRepository, encryptSensitiveString } from '@prooflayer/scanner-core';
+import { generateKeyPairSync } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const prismaMock = vi.hoisted(() => ({
   scan: {
     findUnique: vi.fn(),
     update: vi.fn(async ({ data }: { data: unknown }) => data),
+  },
+  gitHubInstallation: {
+    findFirst: vi.fn(),
+    update: vi.fn(async () => ({})),
+    updateMany: vi.fn(async () => ({})),
   },
   project: { update: vi.fn(async () => ({})) },
   scannerExecution: { create: vi.fn(async () => ({})) },
@@ -85,7 +92,8 @@ vi.mock('node:fs/promises', async (importOriginal) => ({
   writeFile: vi.fn(async () => undefined),
 }));
 vi.mock('@prooflayer/database', () => ({ prisma: prismaMock, Prisma: {} }));
-vi.mock('@prooflayer/scanner-core', () => ({
+vi.mock('@prooflayer/scanner-core', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@prooflayer/scanner-core')>()),
   cloneGitHubRepository: vi.fn(),
   createIsolatedWorkspace: vi.fn(async () => workspaceMock),
   detectTechStack: vi.fn(async () => ({ languages: ['TypeScript'], frameworks: ['Express'] })),
@@ -240,5 +248,169 @@ describe('Prooflayer worker scan lifecycle', () => {
       enableAiEnrichment: false,
     });
     expect(prismaMock.scan.update).not.toHaveBeenCalled();
+  });
+
+  it('clones a connected private repository with the decrypted installation token and records exact commit SHA', async () => {
+    vi.mocked(cloneGitHubRepository).mockResolvedValue({
+      commitSha: 'f'.repeat(40),
+      branch: 'release',
+    });
+    prismaMock.gitHubInstallation.findFirst.mockResolvedValue({
+      id: 'inst-row-1',
+      installationId: '123456',
+      organizationId: 'org-1',
+      encryptedAccessToken: encryptSensitiveString('ghs_private_repo_token'),
+      tokenExpiresAt: new Date(Date.now() + 60 * 60 * 1000),
+    });
+    prismaMock.scan.findUnique.mockResolvedValue({
+      ...baseScan,
+      sourceType: 'GITHUB',
+      artifactKey: null,
+      branch: 'release',
+      repositoryUrl: 'https://github.com/acme/private-api',
+      installationId: '123456',
+      project: { ...baseScan.project, repositoryUrl: 'https://github.com/acme/public-api' },
+    });
+
+    await processScanJob({
+      scanId: 'scan-1',
+      projectId: 'proj-1',
+      organizationId: 'org-1',
+      kind: 'source',
+      enableAiEnrichment: false,
+      scanners: ['prooflayer-static'],
+    });
+
+    expect(prismaMock.gitHubInstallation.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ installationId: '123456', organizationId: 'org-1', revokedAt: null }),
+      }),
+    );
+    expect(cloneGitHubRepository).toHaveBeenCalledWith({
+      repositoryUrl: 'https://github.com/acme/private-api',
+      branch: 'release',
+      destDir: workspaceMock.sourceDir,
+      accessToken: 'ghs_private_repo_token',
+    });
+    const scanUpdates = prismaMock.scan.update.mock.calls.map((call: [{ data: { commitSha?: string } }]) => call[0].data);
+    expect(scanUpdates.some((u) => u.commitSha === 'f'.repeat(40))).toBe(true);
+  });
+
+  it('keeps manual public GitHub cloning functional without an installation token', async () => {
+    vi.mocked(cloneGitHubRepository).mockResolvedValue({
+      commitSha: 'a'.repeat(40),
+      branch: 'main',
+    });
+    prismaMock.scan.findUnique.mockResolvedValue({
+      ...baseScan,
+      sourceType: 'GITHUB',
+      artifactKey: null,
+      repositoryUrl: 'https://github.com/acme/public-api',
+      installationId: null,
+      project: { ...baseScan.project, repositoryUrl: 'https://github.com/acme/public-api' },
+    });
+
+    await processScanJob({
+      scanId: 'scan-1',
+      projectId: 'proj-1',
+      organizationId: 'org-1',
+      kind: 'source',
+      enableAiEnrichment: false,
+      scanners: ['prooflayer-static'],
+    });
+
+    expect(cloneGitHubRepository).toHaveBeenCalledWith({
+      repositoryUrl: 'https://github.com/acme/public-api',
+      branch: 'main',
+      destDir: workspaceMock.sourceDir,
+      accessToken: undefined,
+    });
+    expect(prismaMock.gitHubInstallation.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('fails a connected scan cleanly when the GitHub installation was revoked', async () => {
+    prismaMock.gitHubInstallation.findFirst.mockResolvedValue(null);
+    prismaMock.scan.findUnique.mockResolvedValue({
+      ...baseScan,
+      sourceType: 'GITHUB',
+      artifactKey: null,
+      repositoryUrl: 'https://github.com/acme/private-api',
+      installationId: '123456',
+    });
+
+    await processScanJob({
+      scanId: 'scan-1',
+      projectId: 'proj-1',
+      organizationId: 'org-1',
+      kind: 'source',
+      enableAiEnrichment: false,
+    });
+
+    const finalUpdate = prismaMock.scan.update.mock.calls.at(-1)?.[0] as { data: { status: string; errorMessage: string } };
+    expect(finalUpdate.data.status).toBe('FAILED');
+    expect(finalUpdate.data.errorMessage).toContain('revoked');
+    expect(cloneGitHubRepository).not.toHaveBeenCalled();
+    expect(workspaceMock.cleanup).toHaveBeenCalledOnce();
+  });
+
+  it('refreshes an expired installation token inside the worker using the shared encrypted store', async () => {
+    vi.mocked(cloneGitHubRepository).mockResolvedValue({
+      commitSha: 'b'.repeat(40),
+      branch: 'main',
+    });
+    prismaMock.gitHubInstallation.findFirst.mockResolvedValue({
+      id: 'inst-row-2',
+      installationId: '123456',
+      organizationId: 'org-1',
+      encryptedAccessToken: encryptSensitiveString('ghs_expired'),
+      tokenExpiresAt: new Date(Date.now() - 60_000),
+    });
+    prismaMock.scan.findUnique.mockResolvedValue({
+      ...baseScan,
+      sourceType: 'GITHUB',
+      artifactKey: null,
+      repositoryUrl: 'https://github.com/acme/private-api',
+      installationId: '123456',
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        status: 201,
+        headers: new Headers(),
+        text: async () =>
+          JSON.stringify({
+            token: 'ghs_refreshed_token',
+            expires_at: new Date(Date.now() + 3600_000).toISOString(),
+            permissions: { contents: 'read', metadata: 'read' },
+            repository_selection: 'ALL',
+          }),
+      })),
+    );
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    process.env.GITHUB_APP_ID = '12345';
+    process.env.GITHUB_APP_PRIVATE_KEY = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+
+    await processScanJob({
+      scanId: 'scan-1',
+      projectId: 'proj-1',
+      organizationId: 'org-1',
+      kind: 'source',
+      enableAiEnrichment: false,
+      scanners: ['prooflayer-static'],
+    });
+
+    expect(prismaMock.gitHubInstallation.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'inst-row-2' },
+        data: expect.objectContaining({ encryptedAccessToken: expect.stringContaining(':') }),
+      }),
+    );
+    expect(cloneGitHubRepository).toHaveBeenCalledWith(
+      expect.objectContaining({ accessToken: 'ghs_refreshed_token' }),
+    );
+    vi.unstubAllGlobals();
+    delete process.env.GITHUB_APP_ID;
+    delete process.env.GITHUB_APP_PRIVATE_KEY;
   });
 });

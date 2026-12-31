@@ -60,7 +60,7 @@ Demo seed credentials (only if `pnpm db:seed` was run): `demo@prooflayer.dev` / 
 ### Four Input Methods
 | Input | How it works |
 |---|---|
-| **GitHub** | Public repository URL clone with branch/commit capture. Private repos require GitHub OAuth credentials (`GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`) and encrypted token storage. |
+| **GitHub** | Public repository URL clone with branch/commit capture, or connect a read-only GitHub App to browse/search repositories, pick a branch, and scan private repositories using encrypted short-lived installation tokens. |
 | **Live URL** | Domain/URL validation, ownership verification (DNS TXT or `.well-known/prooflayer-verify.txt`), and three assessment tiers: passive, controlled DAST, authenticated. SSRF/DNS-rebinding guards on every request. |
 | **ZIP Upload** | Validated archive upload to S3/MinIO with zip-slip, zip-bomb, symlink, file-count, and depth limits plus configurable retention. |
 | **Official CLI** | `@prooflayer/cli` authenticates with an API key, packages a project while excluding `.prooflayerignore` and sensitive files, submits scans, polls status, lists findings, and exports reports. |
@@ -70,6 +70,29 @@ Demo seed credentials (only if `pnpm db:seed` was run): `demo@prooflayer.dev` / 
 - **Live assessment:** Native passive HTTP/TLS/header/cookie/redirect/exposed-path inspector plus **OWASP ZAP** adapter for authorized controlled DAST.
 - **Provider-independent AI remediation:** OpenAI, Anthropic, Gemini, or OpenAI-compatible endpoint with secret redaction, prompt-injection defenses, token/cost tracking, and Zod-validated structured output. Without `AI_API_KEY`, deterministic evidence-grounded explanations and remediation steps are produced (clearly labeled as fallback).
 - **Findings & risk engine:** Stable SHA-256 fingerprinting, persistent issues vs. per-scan occurrences, 0–100 explainable security posture score with grade, cross-scan comparison, and JSON/PDF reports.
+
+### GitHub App Setup (for repository browsing & private repositories)
+
+Manual `https://github.com/owner/repository` + branch entry works without any GitHub credentials. To connect a GitHub account:
+
+1. In GitHub, go to **Settings → Developer settings → GitHub Apps → New GitHub App**.
+2. Set **Homepage URL** to `http://localhost:3100`.
+3. Set **Setup URL** to `http://localhost:4100/api/github/callback` (enable *Redirect on update* if available).
+4. Set **Webhook URL** to `http://localhost:4100/api/github/webhook`, choose a **Webhook secret**, and subscribe to *Installation* and *Installation repositories* events.
+5. Under **Repository permissions**, grant **Contents: Read-only** and **Metadata: Read-only** only — no write permissions.
+6. Create the app, copy the **App ID** and **slug**, and generate a **private key** (PEM).
+7. Set in `.env` (and restart `api` and `worker`):
+   ```env
+   GITHUB_APP_ID="123456"
+   GITHUB_APP_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----"
+   GITHUB_APP_SLUG="your-app-slug"
+   GITHUB_APP_CALLBACK_URL="http://localhost:4100/api/github/callback"
+   GITHUB_APP_WEBHOOK_SECRET="your-webhook-secret"
+   ```
+   Literal `\n` sequences in `GITHUB_APP_PRIVATE_KEY` are normalized automatically. Keep `ENCRYPTION_KEY` identical on `api` and `worker` so encrypted installation tokens can be decrypted by both.
+8. In Prooflayer, open **New Security Assessment → GitHub Repo → Connect GitHub**, approve the installation, then **Browse repositories**, search, pick a repository and branch, and click **Use selected repository**. The existing Repository HTTPS URL and Branch inputs are auto-populated; **Start GitHub scan** uses the same `POST /api/scans/source` queue, worker, scanners, findings, and reports as manual entry.
+
+Prooflayer never requests personal access tokens, never sends installation tokens or the App private key to the browser, and enforces tenant/organization scoping on every connected installation. Static scans never execute repository scripts. If credentials are unset, the UI shows the exact missing environment variables and manual public cloning remains available.
 
 ### Workspace & Security
 Public pages (Landing, Features, How It Works, Capabilities, Pricing, Docs, Sign-up, Login, Forgot Password) and authenticated dashboard pages (Overview, Projects, New Scan, Scan Details, Findings Explorer, Finding Details, Remediation Workspace, Scan History & Compare, Live Target Management, Reports, Settings).
@@ -100,7 +123,7 @@ Copy `.env.example` to `.env`. Core settings are pre-populated for local Docker 
 |---|---|---|
 | Core infrastructure | `DATABASE_URL`, `REDIS_URL`, `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `JWT_SECRET`, `ENCRYPTION_KEY` | Yes (defaults suitable for local dev) |
 | App URLs | `APP_URL`, `API_PUBLIC_URL`, `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_APP_URL` | Yes (defaults for localhost) |
-| GitHub OAuth | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `GITHUB_CALLBACK_URL` | Private repos only |
+| GitHub App | `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_SLUG`, `GITHUB_APP_CALLBACK_URL`, `GITHUB_APP_WEBHOOK_SECRET` | GitHub connection / private repos only |
 | AI enrichment | `AI_PROVIDER`, `AI_API_KEY`, `AI_MODEL`, `AI_BASE_URL` | Full LLM enrichment only |
 | Live DAST | `ZAP_API_URL`, `ZAP_API_KEY`, `LIVE_SCAN_TIMEOUT_MS`, `LIVE_SCAN_MAX_PAGES` | Controlled DAST only |
 | Scanners | `SCANNER_EXECUTION_MODE` (`local`\|`docker`), `SCANNER_DOCKER_IMAGE`, `SCANNER_TIMEOUT_MS` | Optional |
@@ -117,7 +140,7 @@ pnpm build       # Prisma generate + full monorepo build including next build
 pnpm test        # Vitest suites across all 9 test-bearing packages
 ```
 
-Verified results: **18/18 typecheck tasks**, **11/11 build tasks**, **16/16 test tasks (26 tests)** passing, plus a live end-to-end smoke run against the containerized stack covering registration, project creation, ZIP upload to MinIO/S3, source scan execution, findings/posture score, deterministic AI remediation, JSON/PDF reports, checklist generation, live passive assessment, unauthorized-DAST blocking (403), and CLI login/projects/findings/report.
+Verified results: **18/18 typecheck tasks**, **11/11 build tasks**, **16/16 test tasks (54 tests)** passing, plus a live end-to-end smoke run against the containerized stack covering registration, project creation, ZIP upload to MinIO/S3, source scan execution, findings/posture score, deterministic AI remediation, JSON/PDF reports, checklist generation, live passive assessment, unauthorized-DAST blocking (403), manual public GitHub cloning, and CLI login/projects/findings/report. GitHub App installation/private-repository flows are unit-tested with mocked GitHub API responses and require real App credentials for live execution.
 
 ---
 

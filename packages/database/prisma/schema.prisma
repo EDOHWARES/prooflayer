@@ -122,6 +122,7 @@ model User {
   passwordResetTokens PasswordResetToken[]
   notifications       Notification[]
   githubAccounts      RepositoryConnection[]
+  githubInstallations GitHubInstallation[] @relation("GitHubConnectedBy")
 }
 
 model PasswordResetToken {
@@ -150,6 +151,7 @@ model Organization {
   apiCredentials  ApiCredential[]
   auditLogs       AuditLog[]
   notifications   Notification[]
+  githubInstallations GitHubInstallation[]
 }
 
 model Membership {
@@ -212,6 +214,30 @@ model RepositoryConnection {
   @@index([projectId])
 }
 
+model GitHubInstallation {
+  id                   String    @id @default(cuid())
+  installationId       String    @unique
+  organizationId       String
+  connectedByUserId    String
+  accountLogin         String
+  accountType          String    @default("User")
+  accountAvatarUrl     String?
+  htmlUrl              String?
+  repositorySelection  String    @default("ALL")
+  permissions          Json?
+  encryptedAccessToken String?
+  tokenExpiresAt       DateTime?
+  suspendedAt          DateTime?
+  revokedAt            DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  connectedBy  User         @relation("GitHubConnectedBy", fields: [connectedByUserId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, revokedAt])
+}
+
 model ProjectTarget {
   id                 String                   @id @default(cuid())
   projectId          String
@@ -262,6 +288,8 @@ model Scan {
   status             ScanStatus      @default(QUEUED)
   branch             String?
   commitSha          String?
+  repositoryUrl      String?
+  installationId     String?
   artifactKey        String?
   artifactDeletedAt  DateTime?
   detectedStack      Json?

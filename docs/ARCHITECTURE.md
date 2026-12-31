@@ -20,7 +20,7 @@ Prooflayer is structured as a TypeScript monorepo (`pnpm` + `Turborepo`) impleme
 | `@prooflayer/database` | Prisma schema (18+ relational models), migrations, database client, optional explicit demo seeding |
 | `@prooflayer/findings` | Finding normalization, stable SHA-256 fingerprinting, cross-scan issue tracking, scan diffing |
 | `@prooflayer/risk-engine` | Explainable Security Posture Score (0–100) with transparent weighted deductions and confidence factors |
-| `@prooflayer/scanner-core` | Isolated workspace manager, zip-slip/zip-bomb safe extractor, stack/framework detector, DNS-rebinding & SSRF guard |
+| `@prooflayer/scanner-core` | Isolated workspace manager, zip-slip/zip-bomb safe extractor, stack/framework detector, DNS-rebinding & SSRF guard, GitHub App JWT/token & read-only API client |
 | `@prooflayer/scanner-adapters` | Pluggable adapters for Semgrep, Gitleaks, OSV-Scanner, Trivy, Prooflayer Native JS/TS/Config AST analyzer, Live HTTP/TLS/Header/Cookie/Passive crawler, and OWASP ZAP |
 | `@prooflayer/ai-engine` | Provider-independent LLM abstraction (OpenAI, Anthropic, Gemini, OpenAI-compatible) with secret redaction, prompt-injection defense, token/cost tracking, and Zod output validation |
 
@@ -30,6 +30,6 @@ Prooflayer is structured as a TypeScript monorepo (`pnpm` + `Turborepo`) impleme
 2. **No Host Docker Socket Exposure:** Workers run isolated subprocesses with resource limits/timeouts or sibling containers via restricted runner; `/var/run/docker.sock` is never mounted into scanner containers.
 3. **Archive Extraction Defense:** Enforces max compressed size, max uncompressed bytes, max file count, max directory depth, rejects symlinks, and blocks path traversal (`..` / absolute paths).
 4. **Live Assessment Authorization & SSRF Defense:** Requires domain ownership verification (DNS TXT or `.well-known/prooflayer-verify.txt`) and active unexpired `AuthorizationRecord` before controlled dynamic testing. Resolves DNS before connecting, pins resolved public IP, blocks RFC1918/loopback/link-local/CGNAT/metadata IPs, validates redirects hop-by-hop, and enforces safe rate limits.
-5. **Credential & Secret Protection:** Passwords hashed with `scrypt` + per-user salt; API keys stored as SHA-256 hashes; GitHub tokens encrypted at rest with AES-256-GCM; AI context passes through a secret-redaction filter before leaving the worker.
+5. **Credential & Secret Protection:** Passwords hashed with `scrypt` + per-user salt; API keys stored as SHA-256 hashes; GitHub App installation tokens encrypted at rest with AES-256-GCM and refreshed via short-lived App JWTs (read-only `contents`/`metadata` only, never exposed to the browser, no PATs); AI context passes through a secret-redaction filter before leaving the worker.
 6. **Tenant Isolation & Audit Logging:** All tenant queries scoped by `organizationId` with role checks (`OWNER`, `ADMIN`, `MEMBER`, `VIEWER`) and immutable `AuditLog` entries.
 

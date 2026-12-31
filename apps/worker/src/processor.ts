@@ -16,7 +16,9 @@ import {
   cloneGitHubRepository,
   createIsolatedWorkspace,
   detectTechStack,
+  encryptSensitiveString,
   extractZipSafely,
+  resolveInstallationAccessToken,
 } from '@prooflayer/scanner-core';
 import { AssessmentType, Confidence, FindingStatus, Severity } from '@prooflayer/shared';
 import { writeFile } from 'node:fs/promises';
@@ -86,12 +88,48 @@ export async function processScanJob(payload: ScanJobPayload): Promise<void> {
   try {
     if (payload.kind === 'source') {
       if (scan.sourceType === 'GITHUB') {
-        const repoUrl = scan.project.repositoryUrl;
+        const repoUrl = scan.repositoryUrl || scan.project.repositoryUrl;
         if (!repoUrl) throw new Error('Missing repository URL on project');
+
+        let accessToken: string | undefined;
+        if (scan.installationId) {
+          const installation = await prisma.gitHubInstallation.findFirst({
+            where: {
+              installationId: scan.installationId,
+              organizationId: payload.organizationId,
+              revokedAt: null,
+              suspendedAt: null,
+            },
+          });
+          if (!installation) {
+            throw new Error('GitHub installation was revoked. Reconnect GitHub before scanning private repositories.');
+          }
+          accessToken = await resolveInstallationAccessToken(installation, {
+            onInvalidated: async () => {
+              await prisma.gitHubInstallation.updateMany({
+                where: { id: installation.id },
+                data: { encryptedAccessToken: null, tokenExpiresAt: null },
+              });
+            },
+            onRefreshed: async (issued) => {
+              await prisma.gitHubInstallation.update({
+                where: { id: installation.id },
+                data: {
+                  encryptedAccessToken: encryptSensitiveString(issued.token),
+                  tokenExpiresAt: new Date(issued.expires_at),
+                  permissions: issued.permissions,
+                  repositorySelection: issued.repository_selection,
+                },
+              });
+            },
+          });
+        }
+
         const clone = await cloneGitHubRepository({
           repositoryUrl: repoUrl,
           branch: scan.branch ?? scan.project.defaultBranch,
           destDir: workspace.sourceDir,
+          accessToken,
         });
         commitSha = clone.commitSha;
         branch = clone.branch;
