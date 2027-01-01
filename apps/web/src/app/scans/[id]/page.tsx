@@ -512,6 +512,37 @@ export default function ScanDetailPage() {
             </div>
           )}
 
+          {scan.warnings.length > 0 && !progress?.stopped && (
+            <div className="pl-panel border border-amber-500/40 p-4" role="status">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                <div className="min-w-0">
+                  <h2 className="font-heading text-xs font-semibold text-pl-text">
+                    Partial coverage — some scanners ran with limited results
+                  </h2>
+                  <ul className="mt-2 space-y-1 text-xs leading-relaxed text-pl-muted">
+                    {scan.warnings.map((warning, idx) => (
+                      <li key={idx}>{warning}</li>
+                    ))}
+                  </ul>
+                  <p className="mt-2 text-[11px] text-pl-faint">
+                    Findings and the security posture may omit results from degraded scanners. Retry the scan for full coverage.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleRetry}
+                    disabled={retrying}
+                    className="mt-3 inline-flex items-center gap-1.5 rounded border border-amber-500/50 px-3 py-1.5 text-xs font-medium text-amber-300 transition hover:bg-amber-500/10 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${retrying ? 'animate-spin' : ''}`} />
+                    {retrying ? 'Retrying...' : 'Retry scan'}
+                  </button>
+                  {retryError && <p className="mt-2 text-xs text-red-400">{retryError}</p>}
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Posture + Metadata Strip */}
           <div className="grid gap-4 sm:grid-cols-3">
             <div className="pl-panel p-5">
@@ -574,10 +605,20 @@ export default function ScanDetailPage() {
                     <tr key={ex.id}>
                       <td className="px-5 py-3 font-mono font-medium text-pl-text">{ex.scannerName}</td>
                       <td className="px-5 py-3 font-mono text-pl-muted">{ex.scannerVersion ?? '—'}</td>
-                      <td className="px-5 py-3 font-mono text-pl-text">{ex.status}</td>
+                      <td
+                        className={`px-5 py-3 font-mono ${
+                          ex.status === 'COMPLETED'
+                            ? ''
+                            : ['TIMED_OUT', 'FAILED'].includes(ex.status)
+                              ? 'text-amber-400'
+                              : 'text-pl-muted'
+                        }`}
+                      >
+                        {ex.status}
+                      </td>
                       <td className="px-5 py-3 font-mono text-pl-text">{ex.findingsCount}</td>
                       <td className="px-5 py-3 font-mono text-pl-muted">{ex.durationMs}ms</td>
-                      <td className="px-5 py-3 text-pl-muted">{ex.diagnostic ?? 'OK'}</td>
+                      <td className="max-w-md break-words px-5 py-3 text-pl-muted">{ex.diagnostic ?? 'OK'}</td>
                     </tr>
                   ))}
                 </tbody>

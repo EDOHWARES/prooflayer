@@ -290,10 +290,18 @@ export class ScansController {
   async retry(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
     const scan = await prisma.scan.findFirst({
       where: { id, project: { organizationId: req.auth!.organizationId } },
+      include: { scannerExecutions: { select: { status: true, diagnostic: true } } },
     });
     if (!scan) throw new NotFoundException('Scan not found');
-    if (scan.status !== 'FAILED' && scan.status !== 'CANCELLED') {
-      throw new BadRequestException('Only failed or cancelled scans can be retried');
+    const hasDegradedCoverage = scan.scannerExecutions.some(
+      (ex) =>
+        ex.status === 'TIMED_OUT' ||
+        ex.status === 'FAILED' ||
+        ex.status === 'UNAVAILABLE' ||
+        (ex.status === 'COMPLETED' && Boolean(ex.diagnostic)),
+    );
+    if (scan.status !== 'FAILED' && scan.status !== 'CANCELLED' && !(scan.status === 'COMPLETED' && hasDegradedCoverage)) {
+      throw new BadRequestException('Only failed, cancelled, or partially covered scans can be retried');
     }
 
     if (scan.sourceType === 'ZIP_UPLOAD' || scan.sourceType === 'CLI') {

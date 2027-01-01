@@ -49,10 +49,11 @@ export async function runOsvScannerAdapter(ctx: SourceScannerContext): Promise<S
   }
 
   const version = ver.stdout.trim() || 'unknown';
+  const timeoutMs = ctx.timeoutMs ?? 300_000;
   const execRes = await runScannerCommand(
     'osv-scanner',
     ['--format', 'json', '-r', ctx.sourceDir],
-    { timeoutMs: ctx.timeoutMs ?? 60_000 },
+    { timeoutMs },
   );
 
   if (execRes.timedOut) {
@@ -61,7 +62,7 @@ export async function runOsvScannerAdapter(ctx: SourceScannerContext): Promise<S
       scannerVersion: version,
       status: 'TIMED_OUT',
       durationMs: execRes.durationMs,
-      diagnostic: 'OSV-Scanner timed out.',
+      diagnostic: `OSV-Scanner execution exceeded configured timeout (${timeoutMs}ms).`,
       findings: [],
     };
   }

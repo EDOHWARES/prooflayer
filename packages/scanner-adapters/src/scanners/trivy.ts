@@ -55,10 +55,11 @@ export async function runTrivyAdapter(ctx: SourceScannerContext): Promise<Scanne
   }
 
   const version = ver.stdout.split('\n')[0]?.trim() || 'unknown';
+  const timeoutMs = ctx.timeoutMs ?? 300_000;
   const execRes = await runScannerCommand(
     'trivy',
     ['fs', '--format', 'json', '--quiet', '--scanners', 'vuln,misconfig', ctx.sourceDir],
-    { timeoutMs: ctx.timeoutMs ?? 90_000 },
+    { timeoutMs },
   );
 
   if (execRes.timedOut) {
@@ -67,7 +68,7 @@ export async function runTrivyAdapter(ctx: SourceScannerContext): Promise<Scanne
       scannerVersion: version,
       status: 'TIMED_OUT',
       durationMs: execRes.durationMs,
-      diagnostic: 'Trivy execution timed out.',
+      diagnostic: `Trivy execution exceeded configured timeout (${timeoutMs}ms).`,
       findings: [],
     };
   }

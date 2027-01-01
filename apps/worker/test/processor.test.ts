@@ -527,4 +527,64 @@ describe('Prooflayer worker scan lifecycle', () => {
     delete process.env.GITHUB_APP_ID;
     delete process.env.GITHUB_APP_PRIVATE_KEY;
   });
+
+  it('passes the configured scanner timeout and discloses degraded coverage on timeout', async () => {
+    process.env.SCANNER_TIMEOUT_MS = '240000';
+    prismaMock.scan.findUnique.mockResolvedValue(baseScan);
+    scannersMock.runSemgrepAdapter.mockResolvedValueOnce({
+      scannerName: 'semgrep',
+      scannerVersion: '1.190.0',
+      status: 'TIMED_OUT',
+      durationMs: 240000,
+      diagnostic: 'Semgrep execution exceeded configured timeout (240000ms).',
+      findings: [],
+    });
+
+    await processScanJob({
+      scanId: 'scan-1',
+      projectId: 'proj-1',
+      organizationId: 'org-1',
+      kind: 'source',
+      enableAiEnrichment: false,
+      scanners: ['semgrep'],
+    });
+
+    expect(scannersMock.runSemgrepAdapter).toHaveBeenCalledWith({
+      sourceDir: workspaceMock.sourceDir,
+      timeoutMs: 240000,
+    });
+    const completed = prismaMock.scan.update.mock.calls.find(
+      ([call]) => (call as { data?: { status?: string } }).data?.status === 'COMPLETED',
+    )?.[0] as { data: { warnings: string[]; coverageDisclosure: string } };
+    expect(completed.data.warnings.join(' ')).toContain('semgrep (timed_out)');
+    expect(completed.data.coverageDisclosure).toContain('Partial coverage: semgrep timed_out');
+    delete process.env.SCANNER_TIMEOUT_MS;
+  });
+
+  it('discloses limited coverage when Semgrep falls back to offline rules', async () => {
+    prismaMock.scan.findUnique.mockResolvedValue(baseScan);
+    scannersMock.runSemgrepAdapter.mockResolvedValueOnce({
+      scannerName: 'semgrep',
+      scannerVersion: '1.190.0',
+      status: 'COMPLETED',
+      durationMs: 45_000,
+      diagnostic: 'Completed with bundled offline Semgrep rules because the registry ruleset timed out.',
+      findings: [],
+    });
+
+    await processScanJob({
+      scanId: 'scan-1',
+      projectId: 'proj-1',
+      organizationId: 'org-1',
+      kind: 'source',
+      enableAiEnrichment: false,
+      scanners: ['semgrep'],
+    });
+
+    const completed = prismaMock.scan.update.mock.calls.find(
+      ([call]) => (call as { data?: { status?: string } }).data?.status === 'COMPLETED',
+    )?.[0] as { data: { warnings: string[]; coverageDisclosure: string } };
+    expect(completed.data.warnings.join(' ')).toContain('semgrep (limited coverage)');
+    expect(completed.data.coverageDisclosure).toContain('semgrep limited coverage');
+  });
 });

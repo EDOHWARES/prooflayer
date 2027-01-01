@@ -28,6 +28,9 @@ export async function runScannerCommand(
           HOME: process.env.HOME ?? '/tmp',
           LANG: 'C.UTF-8',
         },
+        // Run in its own process group so a timeout terminates the scanner and any
+        // child processes it spawned (e.g. Semgrep's Python core), not just the wrapper.
+        detached: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
     } catch {
@@ -46,10 +49,39 @@ export async function runScannerCommand(
     let stderr = '';
     let timedOut = false;
 
+    const killProcessTree = () => {
+      if (child.pid) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+          return;
+        } catch {
+          // Fall through to killing the direct child only.
+        }
+      }
+      child.kill('SIGKILL');
+    };
+
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGKILL');
+      killProcessTree();
     }, timeoutMs);
+
+    // If a stray descendant keeps the inherited stdio pipes open after SIGKILL,
+    // resolve with the timeout result instead of hanging the scan indefinitely.
+    const forceResolveTimer = setTimeout(() => {
+      if (timedOut) {
+        clearTimeout(timer);
+        resolve({
+          found: true,
+          exitCode: null,
+          stdout,
+          stderr: `${stderr}${stderr ? '\n' : ''}Command ${command} did not exit after timeout; terminated process group.`,
+          timedOut: true,
+          durationMs: Date.now() - start,
+        });
+      }
+    }, timeoutMs + 2_000);
+    forceResolveTimer.unref?.();
 
     child.stdout.on('data', (chunk: Buffer) => {
       if (stdout.length < 10 * 1024 * 1024) {
@@ -65,6 +97,7 @@ export async function runScannerCommand(
 
     child.on('error', (err: NodeJS.ErrnoException) => {
       clearTimeout(timer);
+      clearTimeout(forceResolveTimer);
       resolve({
         found: err.code !== 'ENOENT',
         exitCode: null,
@@ -77,6 +110,7 @@ export async function runScannerCommand(
 
     child.on('close', (code) => {
       clearTimeout(timer);
+      clearTimeout(forceResolveTimer);
       resolve({
         found: true,
         exitCode: code,

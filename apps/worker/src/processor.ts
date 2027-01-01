@@ -198,12 +198,19 @@ export async function processScanJob(payload: ScanJobPayload): Promise<void> {
           : ['prooflayer-static', 'semgrep', 'gitleaks', 'osv-scanner', 'trivy'],
       );
 
+      // Respect the configured worker timeout for every scanner instead of letting
+      // individual adapters fall back to their shorter hardcoded defaults.
+      const configuredTimeoutMs = Number(process.env.SCANNER_TIMEOUT_MS ?? 300_000);
+      const scannerTimeoutMs = Number.isFinite(configuredTimeoutMs)
+        ? Math.min(600_000, Math.max(30_000, configuredTimeoutMs))
+        : 300_000;
+      const scannerCtx = { sourceDir: workspace.sourceDir, timeoutMs: scannerTimeoutMs };
       const runnerMap: Record<string, () => Promise<ScannerRunResult>> = {
-        'prooflayer-static': () => runProoflayerStaticAdapter({ sourceDir: workspace.sourceDir }),
-        semgrep: () => runSemgrepAdapter({ sourceDir: workspace.sourceDir }),
-        gitleaks: () => runGitleaksAdapter({ sourceDir: workspace.sourceDir }),
-        'osv-scanner': () => runOsvScannerAdapter({ sourceDir: workspace.sourceDir }),
-        trivy: () => runTrivyAdapter({ sourceDir: workspace.sourceDir }),
+        'prooflayer-static': () => runProoflayerStaticAdapter(scannerCtx),
+        semgrep: () => runSemgrepAdapter(scannerCtx),
+        gitleaks: () => runGitleaksAdapter(scannerCtx),
+        'osv-scanner': () => runOsvScannerAdapter(scannerCtx),
+        trivy: () => runTrivyAdapter(scannerCtx),
       };
 
       const selectedNames = Array.from(requested).filter((name) => runnerMap[name]);
@@ -322,9 +329,17 @@ export async function processScanJob(payload: ScanJobPayload): Promise<void> {
     }
 
     // Scanner executions are persisted as each scanner completes (above) so the UI can show live progress.
+    // Surface every degraded scanner (not just UNAVAILABLE) so a completed scan never
+    // pretends to have full coverage when a scanner timed out or failed.
+    const degradedScanners: ScannerRunResult[] = [];
     for (const res of scannerResults) {
-      if (res.status === 'UNAVAILABLE' && res.diagnostic) {
-        warnings.push(`${res.scannerName}: ${res.diagnostic}`);
+      if (res.status === 'UNAVAILABLE' || res.status === 'TIMED_OUT' || res.status === 'FAILED') {
+        degradedScanners.push(res);
+        warnings.push(`${res.scannerName} (${res.status.toLowerCase()}): ${res.diagnostic ?? 'No diagnostic available.'}`);
+      } else if (res.status === 'COMPLETED' && res.diagnostic) {
+        // A COMPLETED scanner with a diagnostic used a degraded path (e.g. offline fallback rules).
+        degradedScanners.push(res);
+        warnings.push(`${res.scannerName} (limited coverage): ${res.diagnostic}`);
       }
     }
 
@@ -504,6 +519,12 @@ export async function processScanJob(payload: ScanJobPayload): Promise<void> {
       (f) => f.severity === 'CRITICAL' || f.severity === 'HIGH',
     ).length;
 
+    const degradedNote =
+      degradedScanners.length > 0
+        ? ` Partial coverage: ${degradedScanners.map((r) => `${r.scannerName} ${r.status === 'COMPLETED' ? 'limited coverage' : r.status.toLowerCase()}`).join(', ')}. Findings from those scanners are ${degradedScanners.some((r) => r.status !== 'COMPLETED') ? 'excluded; ' : ''}retry the scan for full coverage.`
+        : '';
+    const coverageDisclosure = `${posture.coverageDisclosure}${degradedNote}`;
+
     await prisma.scan.update({
       where: { id: scan.id },
       data: {
@@ -511,7 +532,7 @@ export async function processScanJob(payload: ScanJobPayload): Promise<void> {
         postureScore: posture.score,
         postureGrade: posture.grade,
         postureBreakdown: posture as unknown as Prisma.InputJsonValue,
-        coverageDisclosure: posture.coverageDisclosure,
+        coverageDisclosure,
         warnings,
         completedAt: new Date(),
         aiSummary: {
@@ -526,7 +547,7 @@ export async function processScanJob(payload: ScanJobPayload): Promise<void> {
       data: {
         organizationId: payload.organizationId,
         title: `Scan completed: ${scan.project.name}`,
-        message: `${normalized.length} findings (${criticalOrHighCount} Critical/High). Posture score: ${posture.score}/100 (Grade ${posture.grade}).`,
+        message: `${normalized.length} findings (${criticalOrHighCount} Critical/High). Posture score: ${posture.score}/100 (Grade ${posture.grade}).${degradedNote}`,
         severity: criticalOrHighCount > 0 ? 'warning' : 'info',
       },
     });

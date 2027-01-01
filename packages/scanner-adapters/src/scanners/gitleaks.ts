@@ -26,10 +26,11 @@ export async function runGitleaksAdapter(ctx: SourceScannerContext): Promise<Sca
   }
 
   const version = ver.stdout.trim() || 'unknown';
+  const timeoutMs = ctx.timeoutMs ?? 300_000;
   const execRes = await runScannerCommand(
     'gitleaks',
     ['detect', '--source', ctx.sourceDir, '--no-git', '--report-format', 'json', '--report-path', '-', '--exit-code', '0'],
-    { timeoutMs: ctx.timeoutMs ?? 60_000 },
+    { timeoutMs },
   );
 
   if (execRes.timedOut) {
@@ -38,7 +39,7 @@ export async function runGitleaksAdapter(ctx: SourceScannerContext): Promise<Sca
       scannerVersion: version,
       status: 'TIMED_OUT',
       durationMs: execRes.durationMs,
-      diagnostic: 'Gitleaks execution timed out.',
+      diagnostic: `Gitleaks execution exceeded configured timeout (${timeoutMs}ms).`,
       findings: [],
     };
   }

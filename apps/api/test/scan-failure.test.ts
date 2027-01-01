@@ -60,8 +60,13 @@ describe('scan failure details and retry', () => {
     expect(result.failure?.reason).toContain('Git command timed out after 60000ms');
   });
 
-  it('rejects retry on completed scans and cross-tenant scans', async () => {
-    prismaMock.scan.findFirst.mockResolvedValue({ id: 'scan-done', status: 'COMPLETED', sourceType: 'GITHUB' });
+  it('rejects retry on fully covered completed scans and cross-tenant scans', async () => {
+    prismaMock.scan.findFirst.mockResolvedValue({
+      id: 'scan-done',
+      status: 'COMPLETED',
+      sourceType: 'GITHUB',
+      scannerExecutions: [{ status: 'COMPLETED', diagnostic: null }],
+    });
     await expect(controller().retry(req, 'scan-done')).rejects.toThrow(BadRequestException);
 
     prismaMock.scan.findFirst.mockResolvedValue(null);
@@ -74,6 +79,7 @@ describe('scan failure details and retry', () => {
       status: 'FAILED',
       sourceType: 'ZIP_UPLOAD',
       projectId: 'p1',
+      scannerExecutions: [],
     });
     await expect(controller().retry(req, 'scan-zip')).rejects.toThrow(/upload the ZIP again/i);
   });
@@ -87,6 +93,7 @@ describe('scan failure details and retry', () => {
       repositoryUrl: 'https://github.com/example/repo',
       branch: 'main',
       installationId: null,
+      scannerExecutions: [],
     });
     prismaMock.project.findFirst.mockResolvedValue({ id: 'p1', defaultBranch: 'main', repositoryUrl: null });
     prismaMock.scan.create.mockResolvedValue({ id: 'scan-retry' });
@@ -108,5 +115,29 @@ describe('scan failure details and retry', () => {
       expect.objectContaining({ scanId: 'scan-retry', kind: 'source' }),
     );
     expect(result.scan.id).toBe('scan-retry');
+  });
+
+  it('allows retrying a completed scan with degraded scanner coverage', async () => {
+    prismaMock.scan.findFirst.mockResolvedValueOnce({
+      id: 'scan-partial',
+      status: 'COMPLETED',
+      sourceType: 'GITHUB',
+      projectId: 'p1',
+      repositoryUrl: 'https://github.com/example/repo',
+      branch: 'main',
+      installationId: null,
+      scannerExecutions: [
+        { status: 'COMPLETED', diagnostic: null },
+        { status: 'TIMED_OUT', diagnostic: 'Semgrep execution exceeded configured timeout' },
+      ],
+    });
+    prismaMock.project.findFirst.mockResolvedValue({ id: 'p1', defaultBranch: 'main', repositoryUrl: null });
+    prismaMock.scan.create.mockResolvedValue({ id: 'scan-retry-partial' });
+
+    const result = await controller().retry(req, 'scan-partial');
+    expect(result.scan.id).toBe('scan-retry-partial');
+    expect(queueMock.enqueueScan).toHaveBeenCalledWith(
+      expect.objectContaining({ scanId: 'scan-retry-partial', kind: 'source' }),
+    );
   });
 });
