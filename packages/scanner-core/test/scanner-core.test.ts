@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import archiver from 'archiver';
 import { describe, expect, it } from 'vitest';
 import { detectTechStack } from '../src/stack-detector.js';
+import { describeScanFailure } from '../src/scan-failure.js';
 import {
   DEFAULT_ARCHIVE_LIMITS,
   extractZipSafely,
@@ -213,6 +214,27 @@ describe('@prooflayer/scanner-core', () => {
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }
+  });
+
+  it('classifies network and GitHub scan failures with actionable guidance', () => {
+    const network = describeScanFailure('Git command timed out after 60000ms', 'PREPARING');
+    expect(network.category).toBe('network');
+    expect(network.retryable).toBe(true);
+    expect(network.headline).toContain('Connection');
+    expect(network.reason).toContain('fetch or prepare');
+    expect(network.reason).toContain('Git command timed out');
+    expect(network.hint).toMatch(/retry/i);
+
+    const github = describeScanFailure('GitHub installation was revoked', 'PREPARING');
+    expect(github.category).toBe('github');
+    expect(github.hint).toMatch(/GitHub App/i);
+
+    const missingBranch = describeScanFailure(
+      "Git exited with code 128: fatal: Remote branch main not found in upstream origin",
+      'PREPARING',
+    );
+    expect(missingBranch.category).toBe('github');
+    expect(missingBranch.hint).toMatch(/branch/i);
   });
 
   it('only accepts server-generated upload artifact keys', () => {

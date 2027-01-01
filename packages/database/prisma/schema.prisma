@@ -302,6 +302,7 @@ model Scan {
   coverageDisclosure String?
   aiSummary          Json?
   errorMessage       String?
+  failedStage        String?
   warnings           String[]        @default([])
   startedAt          DateTime?
   completedAt        DateTime?

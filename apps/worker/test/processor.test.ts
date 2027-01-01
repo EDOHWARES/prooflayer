@@ -14,7 +14,10 @@ const prismaMock = vi.hoisted(() => ({
     updateMany: vi.fn(async () => ({})),
   },
   project: { update: vi.fn(async () => ({})) },
-  scannerExecution: { create: vi.fn(async () => ({})) },
+  scannerExecution: {
+    create: vi.fn(async () => ({})),
+    findMany: vi.fn(async () => []),
+  },
   securityIssue: {
     upsert: vi.fn(async ({ create }: { create: Record<string, unknown> }) => ({
       id: 'issue-1',
@@ -395,9 +398,15 @@ describe('Prooflayer worker scan lifecycle', () => {
       enableAiEnrichment: false,
     });
 
-    const finalUpdate = prismaMock.scan.update.mock.calls.at(-1)?.[0] as { data: { status: string; errorMessage: string } };
+    const finalUpdate = prismaMock.scan.update.mock.calls.find(
+      ([call]) => (call as { data?: { status?: string } }).data?.status === 'FAILED',
+    )?.[0] as { data: { status: string; errorMessage: string; failedStage: string } };
     expect(finalUpdate.data.status).toBe('FAILED');
     expect(finalUpdate.data.errorMessage).toContain('cannot access');
+    expect(finalUpdate.data.failedStage).toBe('PREPARING');
+    expect(prismaMock.scannerExecution.create).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: 'SKIPPED' }) }),
+    );
     expect(cloneGitHubRepository).not.toHaveBeenCalled();
   });
 

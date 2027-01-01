@@ -19,6 +19,7 @@ import {
   listRepositoryBranchesAllPages,
   parseGitHubRepositoryUrl,
   parseUploadArtifactKey,
+  describeScanFailure,
 } from '@prooflayer/scanner-core';
 import { TriggerLiveScanSchema, TriggerSourceScanSchema } from '@prooflayer/shared';
 import type { Response } from 'express';
@@ -275,7 +276,53 @@ export class ScansController {
       },
     });
     if (!scan) throw new NotFoundException('Scan not found');
-    return { scan };
+    return {
+      scan,
+      failure:
+        scan.status === 'FAILED' || scan.status === 'CANCELLED'
+          ? describeScanFailure(scan.errorMessage, scan.failedStage)
+          : null,
+    };
+  }
+
+  @Post(':id/retry')
+  @RequireRoles('MEMBER', 'ADMIN', 'OWNER')
+  async retry(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
+    const scan = await prisma.scan.findFirst({
+      where: { id, project: { organizationId: req.auth!.organizationId } },
+    });
+    if (!scan) throw new NotFoundException('Scan not found');
+    if (scan.status !== 'FAILED' && scan.status !== 'CANCELLED') {
+      throw new BadRequestException('Only failed or cancelled scans can be retried');
+    }
+
+    if (scan.sourceType === 'ZIP_UPLOAD' || scan.sourceType === 'CLI') {
+      throw new BadRequestException(
+        'Uploaded source archives are deleted after each scan. Please upload the ZIP again to start a new scan.',
+      );
+    }
+
+    if (scan.sourceType === 'GITHUB') {
+      return this.triggerSourceScan(req, {
+        projectId: scan.projectId,
+        sourceType: 'GITHUB',
+        repositoryUrl: scan.repositoryUrl ?? undefined,
+        branch: scan.branch ?? undefined,
+        installationId: scan.installationId ?? undefined,
+        enableAiEnrichment: true,
+      });
+    }
+
+    if (!scan.targetId) {
+      throw new BadRequestException('The original live target is no longer available');
+    }
+    return this.triggerLiveScan(req, {
+      projectId: scan.projectId,
+      targetId: scan.targetId,
+      assessmentType: scan.assessmentType as 'LIVE_PASSIVE' | 'LIVE_CONTROLLED_DAST' | 'LIVE_AUTHENTICATED',
+      enableAiEnrichment: true,
+      maxPages: 25,
+    });
   }
 
   @Post(':id/cancel')

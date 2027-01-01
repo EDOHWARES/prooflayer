@@ -15,6 +15,7 @@ import {
 import {
   cloneGitHubRepository,
   createIsolatedWorkspace,
+  describeScanFailure,
   detectTechStack,
   encryptSensitiveString,
   extractZipSafely,
@@ -84,6 +85,7 @@ export async function processScanJob(payload: ScanJobPayload): Promise<void> {
 
   const workspace = await createIsolatedWorkspace(`pl-${scan.id}-`);
   const warnings: string[] = [];
+  let currentStage: 'PREPARING' | 'SCANNING' | 'ANALYZING' = 'PREPARING';
   let scannerResults: ScannerRunResult[] = [];
   let detectedStack: unknown = scan.project.detectedStack ?? undefined;
   let commitSha = scan.commitSha;
@@ -179,6 +181,7 @@ export async function processScanJob(payload: ScanJobPayload): Promise<void> {
         data: { detectedStack: detectedStack as Prisma.InputJsonValue },
       });
 
+      currentStage = 'SCANNING';
       await prisma.scan.update({
         where: { id: scan.id },
         data: {
@@ -256,6 +259,7 @@ export async function processScanJob(payload: ScanJobPayload): Promise<void> {
         throw new Error('Live assessment blocked: ownership verification and active authorization required');
       }
 
+      currentStage = 'SCANNING';
       await prisma.scan.update({
         where: { id: scan.id },
         data: { status: 'SCANNING' },
@@ -328,6 +332,7 @@ export async function processScanJob(payload: ScanJobPayload): Promise<void> {
     const rawCombined: NormalizedFinding[] = scannerResults.flatMap((r) => r.findings);
     const normalized = deduplicateNormalizedFindings(rawCombined);
 
+    currentStage = 'ANALYZING';
     await prisma.scan.update({
       where: { id: scan.id },
       data: { status: 'ANALYZING' },
@@ -526,15 +531,52 @@ export async function processScanJob(payload: ScanJobPayload): Promise<void> {
       },
     });
   } catch (err) {
+    const errorMessage = err instanceof Error ? err.message : String(err);
     await prisma.scan.update({
       where: { id: scan.id },
       data: {
         status: 'FAILED',
-        errorMessage: err instanceof Error ? err.message : String(err),
+        failedStage: currentStage,
+        errorMessage,
         warnings,
         completedAt: new Date(),
       },
     });
+    await prisma.notification.create({
+      data: {
+        organizationId: payload.organizationId,
+        title: `Scan failed: ${scan.project.name}`,
+        message: `${describeScanFailure(errorMessage, currentStage).headline}. ${errorMessage.slice(0, 240)}`,
+        severity: 'error',
+      },
+    }).catch(() => undefined);
+
+    // Record explicit telemetry for expected scanners that never started/finished so the
+    // UI never misrepresents them as still running after the scan has stopped.
+    const expectedNames =
+      payload.kind === 'live'
+        ? ['live-passive', 'owasp-zap']
+        : payload.scanners && payload.scanners.length > 0
+          ? payload.scanners
+          : ['prooflayer-static', 'semgrep', 'gitleaks', 'osv-scanner', 'trivy'];
+    const existing = await prisma.scannerExecution.findMany({
+      where: { scanId: scan.id },
+      select: { scannerName: true },
+    });
+    const recorded = new Set(existing.map((e) => e.scannerName));
+    for (const name of expectedNames) {
+      if (recorded.has(name)) continue;
+      await prisma.scannerExecution.create({
+        data: {
+          scanId: scan.id,
+          scannerName: name,
+          status: 'SKIPPED',
+          findingsCount: 0,
+          durationMs: 0,
+          diagnostic: `Scan stopped during ${currentStage.toLowerCase()} before this scanner completed. Retry the scan to run it again.`,
+        },
+      }).catch(() => undefined);
+    }
   } finally {
     await workspace.cleanup();
     if (scan.artifactKey) {
