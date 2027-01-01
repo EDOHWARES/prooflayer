@@ -27,6 +27,9 @@ export interface GitHubInstallationInfo {
   suspended_at: string | null;
   repository_selection: 'ALL' | 'SELECTED';
   permissions: Record<string, string>;
+  target_type?: string | null;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface GitHubInstallationToken {
@@ -155,7 +158,12 @@ interface GithubRequestOptions {
   body?: unknown;
 }
 
-async function githubRequest<T>(path: string, options: GithubRequestOptions): Promise<T> {
+interface GithubResponse<T> {
+  data: T;
+  headers: Headers;
+}
+
+async function githubRequestWithMeta<T>(path: string, options: GithubRequestOptions): Promise<GithubResponse<T>> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${options.token}`,
     Accept: 'application/vnd.github+json',
@@ -176,14 +184,15 @@ async function githubRequest<T>(path: string, options: GithubRequestOptions): Pr
   }
 
   const rawText = await res.text();
-  let parsed: Record<string, unknown> = {};
+  let parsed: unknown = {};
   try {
-    parsed = JSON.parse(rawText) as Record<string, unknown>;
+    parsed = JSON.parse(rawText);
   } catch {
     // non-JSON response
   }
 
   if (!res.ok) {
+    const parsedError = (typeof parsed === 'object' && parsed !== null ? parsed : {}) as Record<string, unknown>;
     const retryAfterHeader = Number(res.headers.get('retry-after') ?? 0);
     const resetUnix = Number(res.headers.get('x-ratelimit-reset') ?? 0);
     const retryAfterSeconds =
@@ -194,7 +203,8 @@ async function githubRequest<T>(path: string, options: GithubRequestOptions): Pr
           : res.status === 429 || res.status === 403
             ? 60
             : undefined;
-    const rawMessage = typeof parsed.message === 'string' ? parsed.message : `GitHub API error (${res.status})`;
+    const rawMessage =
+      typeof parsedError.message === 'string' ? parsedError.message : `GitHub API error (${res.status})`;
     const message =
       retryAfterSeconds !== undefined && (res.status === 429 || res.status === 403)
         ? `GitHub API rate limit reached. Retry after ${retryAfterSeconds}s.`
@@ -202,7 +212,70 @@ async function githubRequest<T>(path: string, options: GithubRequestOptions): Pr
     throw new GitHubApiError(message, res.status, retryAfterSeconds);
   }
 
-  return parsed as T;
+  return { data: parsed as T, headers: res.headers };
+}
+
+async function githubRequest<T>(path: string, options: GithubRequestOptions): Promise<T> {
+  return (await githubRequestWithMeta<T>(path, options)).data;
+}
+
+/** Extracts the rel="next" URL from a GitHub Link header (absolute or relative). */
+function parseNextLink(linkHeader: string | null): string | null {
+  if (!linkHeader) return null;
+  for (const part of linkHeader.split(',')) {
+    const match = /<([^>]+)>\s*;\s*rel="?next"?/i.exec(part.trim());
+    if (match?.[1]) return match[1];
+  }
+  return null;
+}
+
+async function paginate<T extends unknown[]>(
+  firstPath: string,
+  options: { token: string; maxPages: number },
+): Promise<{ items: T; pagesFetched: number; truncated: boolean }> {
+  const items: unknown[] = [];
+  let next: string | null = firstPath;
+  let pagesFetched = 0;
+
+  while (next && pagesFetched < options.maxPages) {
+    const path: string = next.startsWith('https://api.github.com')
+      ? next.slice('https://api.github.com'.length)
+      : next;
+    const res: GithubResponse<unknown[]> = await githubRequestWithMeta<unknown[]>(path, { token: options.token });
+    pagesFetched += 1;
+    if (!Array.isArray(res.data)) break;
+    items.push(...res.data);
+    const nextLink = parseNextLink(res.headers.get('link'));
+    next = nextLink ? nextLink : res.data.length === 100 ? `${path}${path.includes('?') ? '&' : '?'}page=${pagesFetched + 1}` : null;
+  }
+
+  return {
+    items: items as T,
+    pagesFetched,
+    truncated: Boolean(next),
+  };
+}
+
+export async function getGitHubAppInfo(
+  config: GitHubAppConfig | null = getGitHubAppConfig(),
+): Promise<{ slug: string; name: string; html_url: string; permissions: Record<string, string> }> {
+  return githubRequest('/app', { token: createGitHubAppJwt(config) });
+}
+
+/**
+ * Lists GitHub App installations using the App JWT.
+ * Server-side only: this returns installations across ALL GitHub accounts that
+ * installed the App, so callers MUST filter to installations already bound to
+ * the authenticated Prooflayer organization before exposing any data.
+ */
+export async function listAppInstallations(
+  config: GitHubAppConfig | null = getGitHubAppConfig(),
+  options: { maxPages?: number } = {},
+): Promise<GitHubInstallationInfo[]> {
+  const maxPages = Math.max(1, Math.min(20, options.maxPages ?? 10));
+  const token = createGitHubAppJwt(config);
+  const result = await paginate<GitHubInstallationInfo[]>(`/app/installations?per_page=100`, { token, maxPages });
+  return result.items;
 }
 
 export async function getInstallation(
@@ -316,6 +389,42 @@ export async function listInstallationRepositories(
   return { repositories: data.repositories ?? [], totalCount: data.total_count ?? 0 };
 }
 
+/**
+ * Retrieves every repository visible to an installation, following GitHub's
+ * Link header pagination (not just the first 100 or 10 pages).
+ */
+export async function listInstallationRepositoriesAllPages(
+  accessToken: string,
+  options: { maxPages?: number } = {},
+): Promise<{ repositories: GitHubRepoSummary[]; totalCount: number; pagesFetched: number; truncated: boolean }> {
+  const maxPages = Math.max(1, Math.min(30, options.maxPages ?? 20));
+  const repositories: GitHubRepoSummary[] = [];
+  let next: string | null = '/installation/repositories?per_page=100';
+  let pagesFetched = 0;
+  let totalCount = 0;
+
+  while (next && pagesFetched < maxPages) {
+    const path: string = next.startsWith('https://api.github.com') ? next.slice('https://api.github.com'.length) : next;
+    const res: GithubResponse<{ repositories?: GitHubRepoSummary[]; total_count?: number }> =
+      await githubRequestWithMeta<{ repositories?: GitHubRepoSummary[]; total_count?: number }>(path, {
+        token: accessToken,
+      });
+    pagesFetched += 1;
+    const pageRepos: GitHubRepoSummary[] = res.data.repositories ?? [];
+    totalCount = res.data.total_count ?? totalCount;
+    repositories.push(...pageRepos);
+    const nextLink = parseNextLink(res.headers.get('link'));
+    next = nextLink
+      ? nextLink
+      : pageRepos.length === 100
+        ? `${path}${path.includes('?') ? '&' : '?'}page=${pagesFetched + 1}`
+        : null;
+    if (totalCount > 0 && repositories.length >= totalCount) next = null;
+  }
+
+  return { repositories, totalCount, pagesFetched, truncated: Boolean(next) };
+}
+
 export async function listRepositoryBranches(
   accessToken: string,
   owner: string,
@@ -328,6 +437,20 @@ export async function listRepositoryBranches(
     `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches?per_page=${perPage}&page=${page}`,
     { token: accessToken },
   );
+}
+
+/** Loads branches across all GitHub pagination pages, with a safety cap. */
+export async function listRepositoryBranchesAllPages(
+  accessToken: string,
+  owner: string,
+  repo: string,
+  options: { maxPages?: number } = {},
+): Promise<{ branches: GitHubBranch[]; truncated: boolean }> {
+  const result = await paginate<GitHubBranch[]>(
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches?per_page=100`,
+    { token: accessToken, maxPages: Math.max(1, Math.min(20, options.maxPages ?? 10)) },
+  );
+  return { branches: result.items, truncated: result.truncated };
 }
 
 export async function getRepositoryMetadata(

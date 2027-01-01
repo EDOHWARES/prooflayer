@@ -229,6 +229,7 @@ model GitHubInstallation {
   tokenExpiresAt       DateTime?
   suspendedAt          DateTime?
   revokedAt            DateTime?
+  lastSyncedAt         DateTime?
   createdAt            DateTime  @default(now())
   updatedAt            DateTime  @updatedAt
 
@@ -289,6 +290,8 @@ model Scan {
   branch             String?
   commitSha          String?
   repositoryUrl      String?
+  repositoryOwner    String?
+  repositoryName     String?
   installationId     String?
   artifactKey        String?
   artifactDeletedAt  DateTime?

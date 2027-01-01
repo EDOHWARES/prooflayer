@@ -76,21 +76,23 @@ Demo seed credentials (only if `pnpm db:seed` was run): `demo@prooflayer.dev` / 
 Manual `https://github.com/owner/repository` + branch entry works without any GitHub credentials. To connect a GitHub account:
 
 1. In GitHub, go to **Settings → Developer settings → GitHub Apps → New GitHub App**.
-2. Set **Homepage URL** to `http://localhost:3100`.
-3. Set **Setup URL** to `http://localhost:4100/api/github/callback` (enable *Redirect on update* if available).
-4. Set **Webhook URL** to `http://localhost:4100/api/github/webhook`, choose a **Webhook secret**, and subscribe to *Installation* and *Installation repositories* events.
-5. Under **Repository permissions**, grant **Contents: Read-only** and **Metadata: Read-only** only — no write permissions.
+2. Set **Homepage URL** to your Prooflayer web URL (`http://localhost:3100` locally, or your public domain in production).
+3. Set **Setup URL** to `<API_PUBLIC_URL>/api/github/callback` (`http://localhost:4100/api/github/callback` locally; use your public HTTPS API URL in production so GitHub can redirect after installation), and enable **Redirect on update**.
+4. Set **Webhook URL** to `<API_PUBLIC_URL>/api/github/webhook` (public HTTPS in production; a tunnel such as `ngrok http 4100` for local webhook delivery), choose a **Webhook secret**, and subscribe to *Installation* and *Installation repositories* events.
+5. Under **Repository permissions**, grant **Contents: Read-only** and **Metadata: Read-only** only — no write permissions. Leave *Request user authorization (OAuth) during installation* unchecked so the Setup URL is used.
 6. Create the app, copy the **App ID** and **slug**, and generate a **private key** (PEM).
 7. Set in `.env` (and restart `api` and `worker`):
    ```env
    GITHUB_APP_ID="123456"
    GITHUB_APP_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----"
    GITHUB_APP_SLUG="your-app-slug"
-   GITHUB_APP_CALLBACK_URL="http://localhost:4100/api/github/callback"
+   GITHUB_APP_CALLBACK_URL="https://your-public-api.example.com/api/github/callback"
    GITHUB_APP_WEBHOOK_SECRET="your-webhook-secret"
    ```
    Literal `\n` sequences in `GITHUB_APP_PRIVATE_KEY` are normalized automatically. Keep `ENCRYPTION_KEY` identical on `api` and `worker` so encrypted installation tokens can be decrypted by both.
-8. In Prooflayer, open **New Security Assessment → GitHub Repo → Connect GitHub**, approve the installation, then **Browse repositories**, search, pick a repository and branch, and click **Use selected repository**. The existing Repository HTTPS URL and Branch inputs are auto-populated; **Start GitHub scan** uses the same `POST /api/scans/source` queue, worker, scanners, findings, and reports as manual entry.
+8. In Prooflayer, open **New Security Assessment → GitHub Repo → Connect GitHub**, choose your personal account and/or any GitHub organizations you administer, and install the App. Use **Install on another account / organization** to add more installations; use **Configure** next to an installation to grant additional repositories. **Browse repositories** unifies all repositories authorized by all installations connected to your Prooflayer organization, grouped by owner (Personal vs Organization), with search, refresh, visibility/default-branch details, and branch selection. Click **Use selected repository** to auto-populate the existing Repository HTTPS URL, Branch, and pinned installation; **Start GitHub scan** uses the same `POST /api/scans/source` queue, worker, scanners, findings, and reports as manual entry.
+
+GitHub App installation access is the source of truth: a personal installation does not grant access to organization repositories. Each GitHub organization needs its own installation (or repository grant on an existing installation). Prooflayer never exposes another customer's installations, and tenant isolation is enforced on every connected installation.
 
 Prooflayer never requests personal access tokens, never sends installation tokens or the App private key to the browser, and enforces tenant/organization scoping on every connected installation. Static scans never execute repository scripts. If credentials are unset, the UI shows the exact missing environment variables and manual public cloning remains available.
 
@@ -140,7 +142,7 @@ pnpm build       # Prisma generate + full monorepo build including next build
 pnpm test        # Vitest suites across all 9 test-bearing packages
 ```
 
-Verified results: **18/18 typecheck tasks**, **11/11 build tasks**, **16/16 test tasks (54 tests)** passing, plus a live end-to-end smoke run against the containerized stack covering registration, project creation, ZIP upload to MinIO/S3, source scan execution, findings/posture score, deterministic AI remediation, JSON/PDF reports, checklist generation, live passive assessment, unauthorized-DAST blocking (403), manual public GitHub cloning, and CLI login/projects/findings/report. GitHub App installation/private-repository flows are unit-tested with mocked GitHub API responses and require real App credentials for live execution.
+Verified results: **18/18 typecheck tasks**, **11/11 build tasks**, **16/16 test tasks (76 tests across 12 suites)** passing, `docker compose config --quiet` and `docker compose build migrate api worker web` succeeding, plus a live end-to-end smoke run against the containerized stack covering registration, project creation, ZIP upload to MinIO/S3, source scan execution, findings/posture score, deterministic AI remediation, JSON/PDF reports, checklist generation, live passive assessment, unauthorized-DAST blocking (403), manual public GitHub cloning, and CLI login/projects/findings/report. GitHub App multi-installation, personal/organization/private repository discovery, security, and private-scan flows are unit-tested with mocked GitHub API responses; live connected/private-repository scans additionally require real GitHub App installations through the GitHub App UI (see above).
 
 ---
 

@@ -18,6 +18,9 @@ import {
   detectTechStack,
   encryptSensitiveString,
   extractZipSafely,
+  getRepositoryMetadata,
+  GitHubApiError,
+  parseGitHubRepositoryUrl,
   resolveInstallationAccessToken,
 } from '@prooflayer/scanner-core';
 import { AssessmentType, Confidence, FindingStatus, Severity } from '@prooflayer/shared';
@@ -108,7 +111,7 @@ export async function processScanJob(payload: ScanJobPayload): Promise<void> {
             onInvalidated: async () => {
               await prisma.gitHubInstallation.updateMany({
                 where: { id: installation.id },
-                data: { encryptedAccessToken: null, tokenExpiresAt: null },
+                data: { revokedAt: new Date(), encryptedAccessToken: null, tokenExpiresAt: null },
               });
             },
             onRefreshed: async (issued) => {
@@ -125,6 +128,21 @@ export async function processScanJob(payload: ScanJobPayload): Promise<void> {
           });
         }
 
+        if (accessToken) {
+          const parsed = parseGitHubRepositoryUrl(repoUrl);
+          if (!parsed) throw new Error('Invalid GitHub repository URL on scan');
+          try {
+            await getRepositoryMetadata(accessToken, parsed.owner, parsed.repo);
+          } catch (err) {
+            if (err instanceof GitHubApiError && (err.status === 403 || err.status === 404)) {
+              throw new Error(
+                `Connected GitHub installation cannot access ${parsed.owner}/${parsed.repo}. It may be excluded from selected repositories or the installation was revoked.`,
+              );
+            }
+            throw err;
+          }
+        }
+
         const clone = await cloneGitHubRepository({
           repositoryUrl: repoUrl,
           branch: scan.branch ?? scan.project.defaultBranch,
@@ -133,6 +151,13 @@ export async function processScanJob(payload: ScanJobPayload): Promise<void> {
         });
         commitSha = clone.commitSha;
         branch = clone.branch;
+        const parsedClone = parseGitHubRepositoryUrl(repoUrl);
+        if (parsedClone && (!scan.repositoryOwner || !scan.repositoryName)) {
+          await prisma.scan.update({
+            where: { id: scan.id },
+            data: { repositoryOwner: parsedClone.owner, repositoryName: parsedClone.repo },
+          });
+        }
       } else if (scan.sourceType === 'ZIP_UPLOAD' || scan.sourceType === 'CLI') {
         if (!scan.artifactKey) throw new Error('Missing artifactKey for uploaded archive');
         const bytes = await downloadArtifactBytes(scan.artifactKey);
@@ -179,9 +204,45 @@ export async function processScanJob(payload: ScanJobPayload): Promise<void> {
         trivy: () => runTrivyAdapter({ sourceDir: workspace.sourceDir }),
       };
 
-      const tasks = Array.from(requested)
-        .filter((name) => runnerMap[name])
-        .map((name) => runnerMap[name]!());
+      const selectedNames = Array.from(requested).filter((name) => runnerMap[name]);
+      const tasks = selectedNames.map(async (name) => {
+        try {
+          const result = await runnerMap[name]!();
+          await prisma.scannerExecution.create({
+            data: {
+              scanId: scan.id,
+              scannerName: result.scannerName,
+              scannerVersion: result.scannerVersion,
+              status: result.status,
+              findingsCount: result.findings.length,
+              durationMs: result.durationMs,
+              diagnostic: result.diagnostic ?? null,
+            },
+          });
+          return result;
+        } catch (err) {
+          const message = err instanceof Error ? err.message : 'Scanner execution failed unexpectedly.';
+          const failed: ScannerRunResult = {
+            scannerName: name,
+            scannerVersion: null,
+            status: 'FAILED',
+            durationMs: 0,
+            diagnostic: message,
+            findings: [],
+          };
+          await prisma.scannerExecution.create({
+            data: {
+              scanId: scan.id,
+              scannerName: name,
+              status: 'FAILED',
+              findingsCount: 0,
+              durationMs: 0,
+              diagnostic: message.slice(0, 500),
+            },
+          });
+          return failed;
+        }
+      });
 
       scannerResults = await Promise.all(tasks);
     } else {
@@ -213,36 +274,52 @@ export async function processScanJob(payload: ScanJobPayload): Promise<void> {
         zapApiKey: process.env.ZAP_API_KEY,
       };
 
-      const passiveResult = await runLivePassiveInspector(liveCtx);
-      const zapResult = await runOwaspZapAdapter(liveCtx);
-      scannerResults = [passiveResult, zapResult];
+      const liveRunners: Array<{ name: string; run: () => Promise<ScannerRunResult> }> = [
+        { name: 'live-passive', run: () => runLivePassiveInspector(liveCtx) },
+        { name: 'owasp-zap', run: () => runOwaspZapAdapter(liveCtx) },
+      ];
+      scannerResults = await Promise.all(
+        liveRunners.map(async ({ name, run }) => {
+          try {
+            const result = await run();
+            await prisma.scannerExecution.create({
+              data: {
+                scanId: scan.id,
+                scannerName: result.scannerName,
+                scannerVersion: result.scannerVersion,
+                status: result.status,
+                findingsCount: result.findings.length,
+                durationMs: result.durationMs,
+                diagnostic: result.diagnostic ?? null,
+              },
+            });
+            return result;
+          } catch (err) {
+            const message = err instanceof Error ? err.message : 'Live scanner execution failed unexpectedly.';
+            await prisma.scannerExecution.create({
+              data: { scanId: scan.id, scannerName: name, status: 'FAILED', findingsCount: 0, durationMs: 0, diagnostic: message.slice(0, 500) },
+            });
+            return { scannerName: name, scannerVersion: null, status: 'FAILED', durationMs: 0, diagnostic: message, findings: [] } as ScannerRunResult;
+          }
+        }),
+      );
 
+      const passiveResult = scannerResults.find((r) => r.scannerName === 'live-passive');
       await prisma.scanAssessment.create({
         data: {
           scanId: scan.id,
           assessmentType: scan.assessmentType,
           scopeDescription: `Target ${scan.target.url} (rate limit ${scan.target.requestsPerSecond} req/s)`,
-          pagesDiscovered: passiveResult.metadata?.pagesDiscovered ?? 0,
-          endpointsTested: passiveResult.metadata?.endpointsTested ?? 0,
+          pagesDiscovered: passiveResult?.metadata?.pagesDiscovered ?? 0,
+          endpointsTested: passiveResult?.metadata?.endpointsTested ?? 0,
           limitations:
             'External live assessment inspects observable HTTP/TLS responses and public endpoints. It cannot inspect internal source code or prove inaccessible backend authorization logic is secure.',
         },
       });
     }
 
-    // Persist scanner executions
+    // Scanner executions are persisted as each scanner completes (above) so the UI can show live progress.
     for (const res of scannerResults) {
-      await prisma.scannerExecution.create({
-        data: {
-          scanId: scan.id,
-          scannerName: res.scannerName,
-          scannerVersion: res.scannerVersion,
-          status: res.status,
-          findingsCount: res.findings.length,
-          durationMs: res.durationMs,
-          diagnostic: res.diagnostic ?? null,
-        },
-      });
       if (res.status === 'UNAVAILABLE' && res.diagnostic) {
         warnings.push(`${res.scannerName}: ${res.diagnostic}`);
       }

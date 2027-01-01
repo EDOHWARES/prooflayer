@@ -160,8 +160,10 @@ services:
       LIVE_SCAN_TIMEOUT_MS: "${LIVE_SCAN_TIMEOUT_MS:-25000}"
       LIVE_SCAN_MAX_PAGES: "${LIVE_SCAN_MAX_PAGES:-30}"
       SCANNER_EXECUTION_MODE: "${SCANNER_EXECUTION_MODE:-local}"
-      SCANNER_TIMEOUT_MS: "${SCANNER_TIMEOUT_MS:-120000}"
+      SCANNER_TIMEOUT_MS: "${SCANNER_TIMEOUT_MS:-300000}"
       SCANNER_DOCKER_IMAGE: "${SCANNER_DOCKER_IMAGE:-prooflayer/scanners:latest}"
+    volumes:
+      - prooflayer_trivycache:/home/prooflayer/.cache/trivy
     depends_on:
       postgres:
         condition: service_healthy
@@ -200,4 +202,5 @@ volumes:
   prooflayer_pgdata:
   prooflayer_redisdata:
   prooflayer_miniodata:
+  prooflayer_trivycache:
 

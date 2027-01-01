@@ -16,7 +16,7 @@ import { prisma } from '@prooflayer/database';
 import { compareScanSnapshots } from '@prooflayer/findings';
 import {
   getRepositoryMetadata,
-  listRepositoryBranches,
+  listRepositoryBranchesAllPages,
   parseGitHubRepositoryUrl,
 } from '@prooflayer/scanner-core';
 import { TriggerLiveScanSchema, TriggerSourceScanSchema } from '@prooflayer/shared';
@@ -52,6 +52,8 @@ export class ScansController {
     let repoUrl: string | undefined;
     let branch = body.branch || project.defaultBranch;
     let installationId: string | undefined;
+    let parsedOwner: string | undefined;
+    let parsedRepo: string | undefined;
 
     if (body.sourceType === 'GITHUB') {
       repoUrl = body.repositoryUrl || project.repositoryUrl || undefined;
@@ -60,25 +62,48 @@ export class ScansController {
       }
       const parsed = parseGitHubRepositoryUrl(repoUrl);
       if (!parsed) throw new BadRequestException('A valid https://github.com/ repository URL is required');
+      parsedOwner = parsed.owner;
+      parsedRepo = parsed.repo;
 
+      let expectedCommitSha: string | undefined;
+      let accessToken: string | undefined;
       if (body.installationId) {
         // Connected flow: confirm installation belongs to this org AND can access the
         // exact repository/branch before scheduling. Never mint a token for arbitrary repos.
         installationId = body.installationId;
-        const accessToken = await this.installations.resolveAccessToken(
+        accessToken = await this.installations.resolveAccessToken(
           installationId,
           req.auth!.organizationId,
         );
+      } else {
+        // Manual URL entry with active installations: resolve the installation that
+        // actually owns/accesses this repository (personal or organization).
         try {
-          const [metadata, branches] = await Promise.all([
+          const resolved = await this.installations.resolveAccessTokenForRepository(
+            req.auth!.organizationId,
+            parsed.owner,
+            parsed.repo,
+          );
+          installationId = resolved.installation.installationId;
+          accessToken = resolved.accessToken;
+        } catch (err) {
+          // No connected installation covers this URL; fall back to manual public cloning.
+          if (!(err instanceof ForbiddenException)) return this.installations.translateApiError(err);
+        }
+      }
+
+      if (installationId && accessToken) {
+        try {
+          const [metadata, branchResult] = await Promise.all([
             getRepositoryMetadata(accessToken, parsed.owner, parsed.repo),
-            listRepositoryBranches(accessToken, parsed.owner, parsed.repo),
+            listRepositoryBranchesAllPages(accessToken, parsed.owner, parsed.repo),
           ]);
-          const matchingBranch = branches.find((b) => b.name === branch);
+          const matchingBranch = branchResult.branches.find((b) => b.name === branch);
           if (!matchingBranch) {
             throw new BadRequestException(`Branch "${branch}" was not found in the selected repository.`);
           }
           branch = matchingBranch.name;
+          expectedCommitSha = matchingBranch.commit.sha;
           // Keep the canonical HTTPS URL confirmed by the installation.
           repoUrl = `https://github.com/${metadata.full_name}`;
         } catch (err) {
@@ -86,6 +111,8 @@ export class ScansController {
           return this.installations.translateApiError(err);
         }
       }
+      if (!expectedCommitSha) expectedCommitSha = body.commitSha;
+      body.commitSha = expectedCommitSha;
     }
 
     if ((body.sourceType === 'ZIP_UPLOAD' || body.sourceType === 'CLI') && !body.artifactKey) {
@@ -102,6 +129,8 @@ export class ScansController {
         branch,
         commitSha: body.commitSha || null,
         repositoryUrl: repoUrl ?? null,
+        repositoryOwner: parsedOwner ?? null,
+        repositoryName: parsedRepo ?? null,
         installationId: installationId ?? null,
         artifactKey: body.artifactKey || null,
       },

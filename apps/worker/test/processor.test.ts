@@ -1,5 +1,5 @@
 import { normalizeFinding } from '@prooflayer/findings';
-import { cloneGitHubRepository, encryptSensitiveString } from '@prooflayer/scanner-core';
+import { cloneGitHubRepository, encryptSensitiveString, GitHubApiError, getRepositoryMetadata } from '@prooflayer/scanner-core';
 import { generateKeyPairSync } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -95,6 +95,17 @@ vi.mock('@prooflayer/database', () => ({ prisma: prismaMock, Prisma: {} }));
 vi.mock('@prooflayer/scanner-core', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@prooflayer/scanner-core')>()),
   cloneGitHubRepository: vi.fn(),
+  getRepositoryMetadata: vi.fn(async () => ({
+    id: 1,
+    name: 'private-api',
+    full_name: 'acme/private-api',
+    private: true,
+    html_url: 'https://github.com/acme/private-api',
+    default_branch: 'main',
+    description: null,
+    updated_at: null,
+    owner: { login: 'acme', type: 'Organization' },
+  })),
   createIsolatedWorkspace: vi.fn(async () => workspaceMock),
   detectTechStack: vi.fn(async () => ({ languages: ['TypeScript'], frameworks: ['Express'] })),
   extractZipSafely: vi.fn(async () => ({ skippedEntries: [] })),
@@ -294,6 +305,88 @@ describe('Prooflayer worker scan lifecycle', () => {
     });
     const scanUpdates = prismaMock.scan.update.mock.calls.map((call: [{ data: { commitSha?: string } }]) => call[0].data);
     expect(scanUpdates.some((u) => u.commitSha === 'f'.repeat(40))).toBe(true);
+  });
+
+  it('uses the organization installation token for an organization-owned private repository', async () => {
+    vi.mocked(cloneGitHubRepository).mockResolvedValue({ commitSha: 'c'.repeat(40), branch: 'main' });
+    vi.mocked(getRepositoryMetadata).mockResolvedValueOnce({
+      id: 42,
+      name: 'Bault',
+      full_name: 'BAULTIFY/Bault',
+      private: true,
+      html_url: 'https://github.com/BAULTIFY/Bault',
+      default_branch: 'main',
+      description: null,
+      updated_at: null,
+      owner: { login: 'BAULTIFY', type: 'Organization' },
+    });
+    prismaMock.gitHubInstallation.findFirst.mockResolvedValue({
+      id: 'inst-row-org',
+      installationId: '654321',
+      organizationId: 'org-1',
+      accountLogin: 'BAULTIFY',
+      accountType: 'Organization',
+      encryptedAccessToken: encryptSensitiveString('ghs_org_installation_token'),
+      tokenExpiresAt: new Date(Date.now() + 60 * 60 * 1000),
+    });
+    prismaMock.scan.findUnique.mockResolvedValue({
+      ...baseScan,
+      sourceType: 'GITHUB',
+      artifactKey: null,
+      branch: 'main',
+      repositoryUrl: 'https://github.com/BAULTIFY/Bault',
+      repositoryOwner: 'BAULTIFY',
+      repositoryName: 'Bault',
+      installationId: '654321',
+    });
+
+    await processScanJob({
+      scanId: 'scan-1',
+      projectId: 'proj-1',
+      organizationId: 'org-1',
+      kind: 'source',
+      enableAiEnrichment: false,
+      scanners: ['prooflayer-static'],
+    });
+
+    expect(getRepositoryMetadata).toHaveBeenCalledWith('ghs_org_installation_token', 'BAULTIFY', 'Bault');
+    expect(cloneGitHubRepository).toHaveBeenCalledWith(
+      expect.objectContaining({
+        repositoryUrl: 'https://github.com/BAULTIFY/Bault',
+        accessToken: 'ghs_org_installation_token',
+      }),
+    );
+  });
+
+  it('fails cleanly when the pinned installation no longer has access to the repository', async () => {
+    vi.mocked(getRepositoryMetadata).mockRejectedValueOnce(new GitHubApiError('Not Found', 404));
+    prismaMock.gitHubInstallation.findFirst.mockResolvedValue({
+      id: 'inst-row-1',
+      installationId: '123456',
+      organizationId: 'org-1',
+      encryptedAccessToken: encryptSensitiveString('ghs_token'),
+      tokenExpiresAt: new Date(Date.now() + 60 * 60 * 1000),
+    });
+    prismaMock.scan.findUnique.mockResolvedValue({
+      ...baseScan,
+      sourceType: 'GITHUB',
+      artifactKey: null,
+      repositoryUrl: 'https://github.com/acme/private-api',
+      installationId: '123456',
+    });
+
+    await processScanJob({
+      scanId: 'scan-1',
+      projectId: 'proj-1',
+      organizationId: 'org-1',
+      kind: 'source',
+      enableAiEnrichment: false,
+    });
+
+    const finalUpdate = prismaMock.scan.update.mock.calls.at(-1)?.[0] as { data: { status: string; errorMessage: string } };
+    expect(finalUpdate.data.status).toBe('FAILED');
+    expect(finalUpdate.data.errorMessage).toContain('cannot access');
+    expect(cloneGitHubRepository).not.toHaveBeenCalled();
   });
 
   it('keeps manual public GitHub cloning functional without an installation token', async () => {

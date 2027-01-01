@@ -27,9 +27,12 @@ const queueMock = vi.hoisted(() => ({
 
 const githubCoreMock = vi.hoisted(() => ({
   getInstallation: vi.fn(),
+  listAppInstallations: vi.fn(async () => []),
   createInstallationAccessToken: vi.fn(),
   listInstallationRepositories: vi.fn(),
+  listInstallationRepositoriesAllPages: vi.fn(),
   listRepositoryBranches: vi.fn(),
+  listRepositoryBranchesAllPages: vi.fn(),
   getRepositoryMetadata: vi.fn(),
   revokeInstallationToken: vi.fn(async () => undefined),
   resolveInstallationAccessToken: vi.fn(),
@@ -93,6 +96,8 @@ describe('GitHub App installation service', () => {
     delete process.env.GITHUB_APP_CALLBACK_URL;
     delete process.env.APP_URL;
     delete process.env.GITHUB_APP_WEBHOOK_SECRET;
+    prismaMock.gitHubInstallation.findMany.mockResolvedValue([]);
+    githubCoreMock.listAppInstallations.mockResolvedValue([]);
     githubCoreMock.resolveInstallationAccessToken.mockImplementation(async (installation: { encryptedAccessToken: string | null }) => {
       if (!installation.encryptedAccessToken) throw new GitHubApiError('Not Found', 404);
       return 'ghs_cached_token';
@@ -151,7 +156,9 @@ describe('GitHub App controller', () => {
     delete process.env.GITHUB_APP_CALLBACK_URL;
     delete process.env.APP_URL;
     delete process.env.GITHUB_APP_WEBHOOK_SECRET;
+    prismaMock.gitHubInstallation.findMany.mockResolvedValue([activeInstallation]);
     prismaMock.gitHubInstallation.findFirst.mockResolvedValue(activeInstallation);
+    githubCoreMock.listAppInstallations.mockResolvedValue([]);
   });
 
   function configureApp() {
@@ -259,8 +266,10 @@ describe('GitHub App controller', () => {
 
   it('lists and searches accessible repositories, handling revoked and rate-limited states', async () => {
     githubCoreMock.resolveInstallationAccessToken.mockResolvedValue('ghs_cached_token');
-    githubCoreMock.listInstallationRepositories.mockResolvedValueOnce({
+    githubCoreMock.listInstallationRepositoriesAllPages.mockResolvedValueOnce({
       totalCount: 2,
+      pagesFetched: 1,
+      truncated: false,
       repositories: [
         { id: 1, name: 'api', full_name: 'acme/api', private: true, html_url: 'https://github.com/acme/api', default_branch: 'main', description: null, updated_at: null, owner: { login: 'acme', type: 'Organization' } },
         { id: 2, name: 'web', full_name: 'acme/web', private: false, html_url: 'https://github.com/acme/web', default_branch: 'develop', description: null, updated_at: null, owner: { login: 'acme', type: 'Organization' } },
@@ -274,7 +283,7 @@ describe('GitHub App controller', () => {
     await expect(controller.repositories(authReq(), '123456')).rejects.toThrow(ForbiddenException);
 
     githubCoreMock.resolveInstallationAccessToken.mockResolvedValue('ghs_cached_token');
-    githubCoreMock.listInstallationRepositories.mockRejectedValue(
+    githubCoreMock.listInstallationRepositoriesAllPages.mockRejectedValue(
       new GitHubApiError('GitHub API rate limit reached. Retry after 12s.', 429, 12),
     );
     await expect(controller.repositories(authReq(), '123456')).rejects.toMatchObject({ status: 429 });
@@ -288,9 +297,10 @@ describe('GitHub App controller', () => {
       private: true,
       owner: { login: 'acme', type: 'Organization' },
     });
-    githubCoreMock.listRepositoryBranches.mockResolvedValue([
-      { name: 'main', commit: { sha: 'deadbeef1234' }, protected: true },
-    ]);
+    githubCoreMock.listRepositoryBranchesAllPages.mockResolvedValue({
+      truncated: false,
+      branches: [{ name: 'main', commit: { sha: 'deadbeef1234' }, protected: true }],
+    });
     const result = await controller.branches(authReq(), 'acme', 'api', '123456');
     expect(result.branches).toEqual([{ name: 'main', commitSha: 'deadbeef1234', protected: true }]);
     expect(result.repository.defaultBranch).toBe('main');
@@ -332,6 +342,7 @@ describe('Scan submission via existing /api/scans/source', () => {
       repositoryUrl: 'https://github.com/acme/api',
       defaultBranch: 'main',
     });
+    prismaMock.gitHubInstallation.findMany.mockResolvedValue([]);
     prismaMock.gitHubInstallation.findFirst.mockResolvedValue(activeInstallation);
   });
 
@@ -361,10 +372,13 @@ describe('Scan submission via existing /api/scans/source', () => {
   it('validates repository access & branch for connected scans and pins installationId', async () => {
     githubCoreMock.resolveInstallationAccessToken.mockResolvedValue('ghs_cached_token');
     githubCoreMock.getRepositoryMetadata.mockResolvedValue({ full_name: 'acme/private-api', private: true });
-    githubCoreMock.listRepositoryBranches.mockResolvedValue([
-      { name: 'main', commit: { sha: 'abc' }, protected: true },
-      { name: 'release', commit: { sha: 'def' }, protected: false },
-    ]);
+    githubCoreMock.listRepositoryBranchesAllPages.mockResolvedValue({
+      truncated: false,
+      branches: [
+        { name: 'main', commit: { sha: 'abc' }, protected: true },
+        { name: 'release', commit: { sha: 'def' }, protected: false },
+      ],
+    });
     const result = await controller.triggerSourceScan(
       authReq(),
       {
@@ -403,7 +417,10 @@ describe('Scan submission via existing /api/scans/source', () => {
     ).rejects.toThrow(ForbiddenException);
 
     githubCoreMock.getRepositoryMetadata.mockResolvedValue({ full_name: 'acme/private-api', private: true });
-    githubCoreMock.listRepositoryBranches.mockResolvedValue([{ name: 'main', commit: { sha: 'abc' }, protected: true }]);
+    githubCoreMock.listRepositoryBranchesAllPages.mockResolvedValue({
+      truncated: false,
+      branches: [{ name: 'main', commit: { sha: 'abc' }, protected: true }],
+    });
     await expect(
       controller.triggerSourceScan(authReq(), {
         projectId: 'proj-1',

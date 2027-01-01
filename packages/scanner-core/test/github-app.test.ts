@@ -9,8 +9,11 @@ import {
   GitHubApiError,
   hasWritePermissions,
   isSameGitHubRepository,
+  listAppInstallations,
   listInstallationRepositories,
+  listInstallationRepositoriesAllPages,
   listRepositoryBranches,
+  listRepositoryBranchesAllPages,
   parseGitHubRepositoryUrl,
   resolveInstallationAccessToken,
   verifyGitHubWebhookSignature,
@@ -207,4 +210,84 @@ describe('GitHub App API helpers', () => {
     expect(isSameGitHubRepository('https://github.com/Acme/App', 'https://github.com/Acme/Other')).toBe(false);
   });
 
+  it('follows Link header pagination when listing App installations', async () => {
+    process.env.GITHUB_APP_ID = '12345';
+    process.env.GITHUB_APP_PRIVATE_KEY = pem.replace(/\n/g, '\\n');
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers({ link: '<https://api.github.com/app/installations?per_page=100&page=2>; rel="next"' }),
+        text: async () =>
+          JSON.stringify([{ id: 101, account: { login: 'EDOHWARES', type: 'User' }, repository_selection: 'ALL' }]),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () =>
+          JSON.stringify([{ id: 202, account: { login: 'BAULTIFY', type: 'Organization' }, repository_selection: 'SELECTED' }]),
+      });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const installations = await listAppInstallations();
+    expect(installations.map((i) => i.account.login)).toEqual(['EDOHWARES', 'BAULTIFY']);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1]?.[0]).toContain('/app/installations?per_page=100&page=2');
+  });
+
+  it('follows Link header pagination for installation repositories and branches', async () => {
+    const repoPage1 = Array.from({ length: 100 }, (_, idx) => ({
+      id: idx + 1,
+      full_name: `EDOHWARES/repo-${idx + 1}`,
+      private: false,
+      default_branch: 'main',
+    }));
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers({
+          link: '<https://api.github.com/installation/repositories?per_page=100&page=2>; rel="next"',
+        }),
+        text: async () => JSON.stringify({ total_count: 101, repositories: repoPage1 }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () =>
+          JSON.stringify({
+            total_count: 101,
+            repositories: [{ id: 101, full_name: 'BAULTIFY/Bault', private: true, default_branch: 'main' }],
+          }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers({
+          link: '<https://api.github.com/repos/BAULTIFY/Bault/branches?per_page=100&page=2>; rel="next"',
+        }),
+        text: async () => JSON.stringify([{ name: 'main', commit: { sha: 'a'.repeat(40) }, protected: true }]),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () => JSON.stringify([{ name: 'release', commit: { sha: 'b'.repeat(40) }, protected: false }]),
+      });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const repos = await listInstallationRepositoriesAllPages('ghs_token');
+    expect(repos.totalCount).toBe(101);
+    expect(repos.repositories).toHaveLength(101);
+    expect(repos.repositories.at(-1)?.full_name).toBe('BAULTIFY/Bault');
+    expect(repos.truncated).toBe(false);
+
+    const branches = await listRepositoryBranchesAllPages('ghs_token', 'BAULTIFY', 'Bault');
+    expect(branches.branches.map((b) => b.name)).toEqual(['main', 'release']);
+    expect(branches.truncated).toBe(false);
+  });
 });

@@ -47,18 +47,22 @@ function mapSemgrepCategory(checkId: string, cat?: string): FindingCategory {
 
 export async function runSemgrepAdapter(ctx: SourceScannerContext): Promise<ScannerRunResult> {
   const ver = await runScannerCommand('semgrep', ['--version'], { timeoutMs: 10_000 });
-  if (!ver.found || ver.exitCode !== 0) {
+  const versionOutput = ver.stdout.trim();
+  const versionLooksValid = /\d+\.\d+/.test(versionOutput);
+  if (!ver.found || (ver.exitCode !== 0 && !versionLooksValid)) {
     return {
       scannerName: 'semgrep',
-      scannerVersion: null,
+      scannerVersion: versionLooksValid ? versionOutput : null,
       status: 'UNAVAILABLE',
       durationMs: ver.durationMs,
-      diagnostic: 'semgrep binary not installed in worker environment. Install semgrep or enable Docker scanner image.',
+      diagnostic:
+        ver.stderr?.trim() ||
+        'semgrep binary not installed in worker environment. Install semgrep or enable Docker scanner image.',
       findings: [],
     };
   }
 
-  const version = ver.stdout.trim() || 'unknown';
+  const version = versionOutput || 'unknown';
   const execRes = await runScannerCommand(
     'semgrep',
     ['--json', '--config', 'auto', '--no-git-ignore', '--quiet', ctx.sourceDir],

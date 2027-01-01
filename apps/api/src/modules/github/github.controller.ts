@@ -4,6 +4,8 @@ import {
   Delete,
   ForbiddenException,
   Get,
+  HttpException,
+  HttpStatus,
   Param,
   Post,
   Query,
@@ -21,11 +23,12 @@ import {
   getGitHubAppConfig,
   getGitHubAppRequiredEnvVars,
   getInstallation,
-  GitHubApiError,
-  hasWritePermissions,
-  listInstallationRepositories,
   getRepositoryMetadata,
-  listRepositoryBranches,
+  GitHubApiError,
+  GitHubRepoSummary,
+  hasWritePermissions,
+  listInstallationRepositoriesAllPages,
+  listRepositoryBranchesAllPages,
   revokeInstallationToken,
   verifyGitHubWebhookSignature,
 } from '@prooflayer/scanner-core';
@@ -34,7 +37,7 @@ import jwt from 'jsonwebtoken';
 import { randomBytes } from 'node:crypto';
 import { AuditService } from '../../common/audit.service.js';
 import { AuthenticatedRequest, AuthGuard, getJwtSecret, RequireRoles, RolesGuard } from '../../common/auth.guard.js';
-import { GitHubInstallationService } from '../../common/github-installation.service.js';
+import { ActiveGitHubInstallation, GitHubInstallationService } from '../../common/github-installation.service.js';
 
 interface InstallStatePayload {
   sub: string;
@@ -46,19 +49,11 @@ function appRedirectUrl(): string {
   return (process.env.APP_URL ?? 'http://localhost:3100').replace(/\/$/, '');
 }
 
-function safeRepo(repo: {
-  id: number;
-  name: string;
-  full_name: string;
-  private: boolean;
-  html_url: string;
-  default_branch: string;
-  description: string | null;
-  updated_at: string | null;
-  owner: { login: string; type: string; avatar_url?: string | null };
-  archived?: boolean;
-  disabled?: boolean;
-}) {
+function safeRepo(
+  repo: GitHubRepoSummary,
+  installation?: ActiveGitHubInstallation | null,
+  installationIds: string[] = [],
+) {
   return {
     id: repo.id,
     name: repo.name,
@@ -69,9 +64,57 @@ function safeRepo(repo: {
     description: repo.description,
     updatedAt: repo.updated_at,
     owner: repo.owner?.login ?? '',
-    ownerAvatarUrl: repo.owner?.avatar_url ?? null,
+    ownerType: repo.owner?.type ?? installation?.accountType ?? 'Organization',
+    ownerAvatarUrl: repo.owner?.avatar_url ?? installation?.accountAvatarUrl ?? null,
     archived: Boolean(repo.archived),
     disabled: Boolean(repo.disabled),
+    // Installation association: the installation that authorized this repo, plus
+    // any other connected installations that can also access it.
+    installationId: installation?.installationId ?? null,
+    installationIds,
+    installationAccount: installation?.accountLogin ?? null,
+    installationAccountType: installation?.accountType ?? null,
+    configureUrl: installation?.htmlUrl ?? null,
+  };
+}
+
+function safeInstallation(item: ActiveGitHubInstallation) {
+  return {
+    id: item.id,
+    installationId: item.installationId,
+    accountLogin: item.accountLogin,
+    accountType: item.accountType,
+    accountAvatarUrl: item.accountAvatarUrl,
+    htmlUrl: item.htmlUrl,
+    configureUrl: item.htmlUrl,
+    repositorySelection: item.repositorySelection,
+    permissions: item.permissions,
+    connectedAt: item.createdAt,
+    lastSyncedAt: item.lastSyncedAt,
+  };
+}
+
+function errorReason(err: unknown): { reason: string; message: string; status?: number; retryAfterSeconds?: number } {
+  if (err instanceof ForbiddenException) {
+    const resp = err.getResponse();
+    const message = typeof resp === 'string' ? resp : String((resp as { message?: unknown })?.message ?? err.message);
+    return { reason: message.includes('revoked') ? 'REVOKED' : 'FORBIDDEN', message, status: 403 };
+  }
+  if (err instanceof GitHubApiError) {
+    return {
+      reason: err.isRateLimit ? 'RATE_LIMIT' : err.isNotFound ? 'NOT_FOUND' : 'GITHUB_ERROR',
+      message: err.message,
+      status: err.status,
+      retryAfterSeconds: err.retryAfterSeconds,
+    };
+  }
+  const maybeStatus = (err as { status?: number })?.status;
+  const message = err instanceof Error ? err.message : 'Unknown GitHub API error';
+  return {
+    reason: maybeStatus === 429 ? 'RATE_LIMIT' : 'GITHUB_ERROR',
+    message,
+    status: maybeStatus,
+    retryAfterSeconds: (err as { retryAfterSeconds?: number })?.retryAfterSeconds,
   };
 }
 
@@ -94,44 +137,30 @@ export class GitHubController {
     return { config, slug: process.env.GITHUB_APP_SLUG!.trim() };
   }
 
+  private hasAppConfig(): boolean {
+    return Boolean(getGitHubAppConfig()) && getGitHubAppRequiredEnvVars().length === 0;
+  }
+
   @Get('status')
   @UseGuards(AuthGuard)
-  async status(@Req() req: AuthenticatedRequest) {
+  async status(@Req() req: AuthenticatedRequest, @Query('refresh') refresh?: string) {
     const missing = getGitHubAppRequiredEnvVars();
-    const connected = await prisma.gitHubInstallation.findMany({
-      where: { organizationId: req.auth!.organizationId, revokedAt: null, suspendedAt: null },
-      select: {
-        id: true,
-        installationId: true,
-        accountLogin: true,
-        accountType: true,
-        accountAvatarUrl: true,
-        htmlUrl: true,
-        repositorySelection: true,
-        permissions: true,
-        createdAt: true,
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+    const synced =
+      refresh === 'false'
+        ? { installations: await this.installations.listActiveForOrganization(req.auth!.organizationId) }
+        : await this.installations.reconcileInstallations(req.auth!.organizationId);
 
     return {
       configured: missing.length === 0,
       requiredEnvVars: missing,
       appSlug: process.env.GITHUB_APP_SLUG?.trim() ?? null,
-      setupUrl: (process.env.GITHUB_APP_CALLBACK_URL?.trim() ||
-        `${(process.env.API_PUBLIC_URL ?? 'http://localhost:4100').replace(/\/$/, '')}/api/github/callback`),
+      setupUrl:
+        process.env.GITHUB_APP_CALLBACK_URL?.trim() ||
+        `${(process.env.API_PUBLIC_URL ?? 'http://localhost:4100').replace(/\/$/, '')}/api/github/callback`,
+      webhookConfigured: Boolean(process.env.GITHUB_APP_WEBHOOK_SECRET?.trim()),
       publicRepoCloningEnabled: true,
-      installations: connected.map((item) => ({
-        id: item.id,
-        installationId: item.installationId,
-        accountLogin: item.accountLogin,
-        accountType: item.accountType,
-        accountAvatarUrl: item.accountAvatarUrl,
-        htmlUrl: item.htmlUrl,
-        repositorySelection: item.repositorySelection,
-        permissions: item.permissions,
-        connectedAt: item.createdAt,
-      })),
+      reconciliationWarning: synced.warning ?? null,
+      installations: synced.installations.map(safeInstallation),
     };
   }
 
@@ -239,7 +268,7 @@ export class GitHubController {
         action: 'GITHUB_APP_CONNECTED',
         resourceType: 'GitHubInstallation',
         resourceId: installationId,
-        metadata: { accountLogin: info.account.login, repositorySelection: info.repository_selection },
+        metadata: { accountLogin: info.account.login, accountType: info.account.type, repositorySelection: info.repository_selection },
       });
 
       if (req.headers.accept?.includes('application/json')) {
@@ -248,14 +277,17 @@ export class GitHubController {
           installation: {
             installationId,
             accountLogin: info.account.login,
+            accountType: info.account.type,
             repositorySelection: info.repository_selection,
           },
         });
         return;
       }
-      res.redirect(
-        `${appRedirectUrl()}/scans/new?github=connected&account=${encodeURIComponent(info.account.login)}`,
-      );
+      const redirect = new URL('/scans/new', appRedirectUrl());
+      redirect.searchParams.set('github', 'connected');
+      redirect.searchParams.set('account', info.account.login);
+      redirect.searchParams.set('installationId', installationId);
+      res.redirect(redirect.toString());
     } catch (err) {
       if (err instanceof GitHubApiError) {
         if (err.isRateLimit) return fail('rate_limited');
@@ -266,10 +298,11 @@ export class GitHubController {
     }
   }
 
-  private hasAppConfig(): boolean {
-    return Boolean(getGitHubAppConfig()) && getGitHubAppRequiredEnvVars().length === 0;
-  }
-
+  /**
+   * Unified repository discovery across ALL GitHub App installations connected
+   * to the authenticated user's Prooflayer organization (personal + multiple
+   * organizations). GitHub App installation access is the source of truth.
+   */
   @Get('repositories')
   @UseGuards(AuthGuard, RolesGuard)
   @RequireRoles('MEMBER', 'ADMIN', 'OWNER')
@@ -278,30 +311,117 @@ export class GitHubController {
     @Query('installationId') installationId: string | undefined,
     @Query('q') query: string | undefined,
     @Query('page') pageRaw: string | undefined,
+    @Query('perPage') perPageRaw: string | undefined,
+    @Query('refresh') refresh: string | undefined,
   ) {
-    if (!installationId) throw new BadRequestException('installationId is required');
-    const accessToken = await this.installations.resolveAccessToken(
-      installationId,
-      req.auth!.organizationId,
-    );
-    const page = Math.max(1, Math.min(10, Number(pageRaw ?? 1) || 1));
+    const organizationId = req.auth!.organizationId;
+    const page = Math.max(1, Math.min(50, Number(pageRaw ?? 1) || 1));
+    const perPage = Math.max(1, Math.min(100, Number(perPageRaw ?? 100) || 100));
+    const needle = query?.trim().toLowerCase();
 
-    try {
-      const result = await listInstallationRepositories(accessToken, { page, perPage: 100 });
-      const needle = query?.trim().toLowerCase();
-      const repos = result.repositories
-        .filter((r) => !r.archived && !r.disabled)
-        .filter((r) => !needle || r.full_name.toLowerCase().includes(needle))
-        .map(safeRepo);
-      return {
-        repositories: repos,
-        totalCount: result.totalCount,
-        filteredCount: repos.length,
-        page,
-      };
-    } catch (err) {
-      return this.installations.translateApiError(err);
+    let targets: ActiveGitHubInstallation[];
+    let reconciliationWarning: string | null = null;
+    if (installationId) {
+      const single = await this.installations.findActiveForOrganization(organizationId, installationId);
+      if (!single) {
+        throw new ForbiddenException(
+          'This GitHub installation is not connected to your Prooflayer organization (or was revoked/suspended).',
+        );
+      }
+      targets = [single];
+    } else if (refresh === 'true') {
+      const synced = await this.installations.reconcileInstallations(organizationId);
+      targets = synced.installations;
+      reconciliationWarning = synced.warning ?? null;
+    } else {
+      targets = await this.installations.listActiveForOrganization(organizationId);
     }
+
+    if (targets.length === 0) {
+      return {
+        repositories: [],
+        totalCount: 0,
+        filteredCount: 0,
+        page,
+        perPage,
+        hasMore: false,
+        truncated: false,
+        installations: [],
+        errors: [
+          {
+            reason: 'NO_INSTALLATION',
+            accountLogin: null,
+            accountType: null,
+            configureUrl: null,
+            message: 'No GitHub App installation is connected. Install Prooflayer on your personal account or an organization to discover repositories.',
+          },
+        ],
+        reconciliationWarning,
+      };
+    }
+
+    const byFullName = new Map<string, ReturnType<typeof safeRepo>>();
+    const errors: Array<Record<string, unknown>> = [];
+    let truncated = false;
+
+    for (const target of targets) {
+      try {
+        const accessToken = await this.installations.resolveAccessToken(target.installationId, organizationId);
+        const result = await listInstallationRepositoriesAllPages(accessToken);
+        if (result.truncated) truncated = true;
+        for (const repo of result.repositories) {
+          if (repo.archived || repo.disabled) continue;
+          const key = repo.full_name.toLowerCase();
+          const existing = byFullName.get(key);
+          if (existing) {
+            if (!existing.installationIds.includes(target.installationId)) {
+              existing.installationIds.push(target.installationId);
+            }
+            continue;
+          }
+          byFullName.set(key, safeRepo(repo, target, [target.installationId]));
+        }
+      } catch (err) {
+        const info = errorReason(err);
+        errors.push({
+          installationId: target.installationId,
+          accountLogin: target.accountLogin,
+          accountType: target.accountType,
+          configureUrl: target.htmlUrl,
+          ...info,
+        });
+      }
+    }
+
+    if (byFullName.size === 0 && errors.length === targets.length) {
+      const first = errors[0]!;
+      if (first.status === 429) {
+        throw new HttpException(
+          { message: String(first.message), retryAfterSeconds: first.retryAfterSeconds ?? 60 },
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+      throw new ForbiddenException(String(first.message));
+    }
+
+    const accessibleCount = byFullName.size;
+    const filtered = Array.from(byFullName.values())
+      .filter((r) => !needle || r.fullName.toLowerCase().includes(needle) || (r.description ?? '').toLowerCase().includes(needle))
+      .sort((a, b) => a.fullName.localeCompare(b.fullName, undefined, { sensitivity: 'base' }));
+
+    const start = (page - 1) * perPage;
+    return {
+      repositories: filtered.slice(start, start + perPage),
+      totalCount: accessibleCount,
+      filteredCount: filtered.length,
+      page,
+      perPage,
+      hasMore: start + perPage < filtered.length,
+      truncated,
+      installations: targets.map(safeInstallation),
+      errors,
+      reconciliationWarning,
+    };
   }
 
   @Get('repositories/:owner/:repo/branches')
@@ -312,29 +432,57 @@ export class GitHubController {
     @Param('owner') owner: string,
     @Param('repo') repoParam: string,
     @Query('installationId') installationId: string | undefined,
+    @Query('q') branchQuery: string | undefined,
+    @Query('page') pageRaw: string | undefined,
   ) {
-    if (!installationId) throw new BadRequestException('installationId is required');
     const repo = repoParam.replace(/\.git$/i, '');
     if (!/^[A-Za-z0-9_.-]+$/.test(owner) || !/^[A-Za-z0-9_.-]+$/.test(repo)) {
       throw new BadRequestException('Invalid repository name');
     }
-    const accessToken = await this.installations.resolveAccessToken(
-      installationId,
-      req.auth!.organizationId,
-    );
+
+    const organizationId = req.auth!.organizationId;
+    let installation: ActiveGitHubInstallation;
+    let accessToken: string;
+    let metadata: Awaited<ReturnType<typeof getRepositoryMetadata>>;
 
     try {
-      const [metadata, branchList] = await Promise.all([
-        getRepositoryMetadata(accessToken, owner, repo),
-        listRepositoryBranches(accessToken, owner, repo),
-      ]);
+      if (installationId) {
+        installation = (await this.installations.findActiveForOrganization(organizationId, installationId))!;
+        if (!installation) {
+          throw new ForbiddenException('This GitHub installation is not connected to your Prooflayer organization.');
+        }
+        accessToken = await this.installations.resolveAccessToken(installationId, organizationId);
+        metadata = await getRepositoryMetadata(accessToken, owner, repo);
+      } else {
+        const resolved = await this.installations.resolveAccessTokenForRepository(organizationId, owner, repo);
+        installation = resolved.installation;
+        accessToken = resolved.accessToken;
+        metadata = resolved.metadata;
+      }
+    } catch (err) {
+      if (err instanceof ForbiddenException) throw err;
+      return this.installations.translateApiError(err);
+    }
+
+    try {
+      const result = await listRepositoryBranchesAllPages(accessToken, owner, repo);
+      const needle = branchQuery?.trim().toLowerCase();
+      const allBranches = result.branches
+        .filter((b) => !needle || b.name.toLowerCase().includes(needle))
+        .map((b) => ({ name: b.name, commitSha: b.commit.sha, protected: b.protected }));
+      const page = Math.max(1, Math.min(50, Number(pageRaw ?? 1) || 1));
+      const perPage = 100;
       return {
-        repository: safeRepo(metadata),
-        branches: branchList.map((b) => ({
-          name: b.name,
-          commitSha: b.commit.sha,
-          protected: b.protected,
-        })),
+        repository: safeRepo(metadata, installation, [installation.installationId]),
+        installationId: installation.installationId,
+        accountLogin: installation.accountLogin,
+        accountType: installation.accountType,
+        configureUrl: installation.htmlUrl,
+        branches: allBranches.slice((page - 1) * perPage, page * perPage),
+        totalCount: allBranches.length,
+        page,
+        hasMore: page * perPage < allBranches.length,
+        truncated: result.truncated,
       };
     } catch (err) {
       return this.installations.translateApiError(err);
@@ -359,10 +507,8 @@ export class GitHubController {
     if (installation.encryptedAccessToken) {
       try {
         await revokeInstallationToken(decryptSensitiveString(installation.encryptedAccessToken));
-      } catch (err) {
-        if (!(err instanceof GitHubApiError)) {
-          // Local revocation must still succeed even if GitHub is unreachable.
-        }
+      } catch {
+        // Local revocation must still succeed even if GitHub is unreachable.
       }
     }
 
@@ -373,6 +519,7 @@ export class GitHubController {
       action: 'GITHUB_APP_DISCONNECTED',
       resourceType: 'GitHubInstallation',
       resourceId: installationId,
+      metadata: { accountLogin: installation.accountLogin },
     });
     return { ok: true };
   }
@@ -391,11 +538,14 @@ export class GitHubController {
     const payload = (typeof req.body === 'object' && req.body !== null ? req.body : {}) as {
       action?: string;
       installation?: { id?: number; suspended_at?: string | null };
+      repository_selection?: string;
+      repositories_added?: Array<{ full_name?: string }>;
       repositories_removed?: Array<{ full_name?: string }>;
     };
     const installationId = payload.installation?.id ? String(payload.installation.id) : null;
+    if (!installationId) return { ok: true };
 
-    if (event === 'installation' && installationId) {
+    if (event === 'installation') {
       if (payload.action === 'deleted') {
         await this.installations.markRevoked(installationId);
       } else if (payload.action === 'suspend') {
@@ -403,24 +553,44 @@ export class GitHubController {
       } else if (payload.action === 'unsuspend') {
         await prisma.gitHubInstallation.updateMany({
           where: { installationId, revokedAt: null },
-          data: { suspendedAt: null },
+          data: { suspendedAt: null, lastSyncedAt: new Date() },
+        });
+      } else if (payload.action === 'new_permissions_accepted') {
+        await prisma.gitHubInstallation.updateMany({
+          where: { installationId, revokedAt: null },
+          data: { lastSyncedAt: null },
         });
       }
+      // NOTE: `created` intentionally does NOT bind an installation to a tenant.
+      // Binding requires the state-signed setup URL callback so a third party
+      // cannot attach their installation to another customer's workspace.
     }
 
-    if (event === 'installation_repositories' && installationId && payload.action === 'removed') {
-      // Cached tokens stay valid, but GitHub's repository list is re-queried on every browse/scan.
+    if (event === 'installation_repositories' && payload.action) {
       const linked = await prisma.gitHubInstallation.findUnique({
         where: { installationId },
         select: { organizationId: true },
       });
       if (linked) {
+        if (
+          (payload.action === 'added' || payload.action === 'removed') &&
+          (payload.repository_selection === 'ALL' || payload.repository_selection === 'SELECTED')
+        ) {
+          await prisma.gitHubInstallation.updateMany({
+            where: { installationId, revokedAt: null },
+            data: { repositorySelection: payload.repository_selection, lastSyncedAt: null },
+          });
+        }
         await this.audit.log({
           organizationId: linked.organizationId,
-          action: 'GITHUB_APP_REPOSITORIES_REMOVED',
+          action: 'GITHUB_APP_REPOSITORIES_UPDATED',
           resourceType: 'GitHubInstallation',
           resourceId: installationId,
-          metadata: { repositories: (payload.repositories_removed ?? []).map((r) => r.full_name ?? '') },
+          metadata: {
+            action: payload.action,
+            added: (payload.repositories_added ?? []).map((r) => r.full_name ?? ''),
+            removed: (payload.repositories_removed ?? []).map((r) => r.full_name ?? ''),
+          },
         });
       }
     }

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { Suspense, useEffect, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Check, ChevronDown, FileArchive, GitBranch, Globe, RefreshCw, Search, Terminal } from 'lucide-react';
@@ -32,14 +32,18 @@ interface GitHubInstallationSummary {
   accountType: string;
   accountAvatarUrl: string | null;
   htmlUrl: string | null;
+  configureUrl: string | null;
   repositorySelection: string;
   permissions: Record<string, string> | null;
+  connectedAt: string;
 }
 
 interface GitHubStatusResponse {
   configured: boolean;
   requiredEnvVars: string[];
   setupUrl: string;
+  webhookConfigured: boolean;
+  reconciliationWarning: string | null;
   installations: GitHubInstallationSummary[];
 }
 
@@ -52,12 +56,29 @@ interface GitHubRepoOption {
   defaultBranch: string;
   description: string | null;
   owner: string;
+  ownerType: string;
+  ownerAvatarUrl: string | null;
+  installationId: string | null;
+  installationIds: string[];
+  installationAccount: string | null;
+  installationAccountType: string | null;
+  configureUrl: string | null;
 }
 
 interface GitHubBranchOption {
   name: string;
   commitSha: string;
   protected: boolean;
+}
+
+interface GitHubRepoError {
+  installationId?: string | null;
+  accountLogin?: string | null;
+  accountType?: string | null;
+  configureUrl?: string | null;
+  reason: string;
+  message: string;
+  retryAfterSeconds?: number;
 }
 
 const GITHUB_CALLBACK_REASONS: Record<string, string> = {
@@ -103,23 +124,21 @@ function NewScanContent() {
   const [repos, setRepos] = useState<GitHubRepoOption[]>([]);
   const [reposTotalCount, setReposTotalCount] = useState(0);
   const [repoSearch, setRepoSearch] = useState('');
+  const [installFilter, setInstallFilter] = useState('');
   const [reposLoading, setReposLoading] = useState(false);
   const [reposError, setReposError] = useState<string | null>(null);
-  const [selectedInstallationId, setSelectedInstallationId] = useState<string | undefined>(undefined);
+  const [repoErrors, setRepoErrors] = useState<GitHubRepoError[]>([]);
+  const [hasMoreRepos, setHasMoreRepos] = useState(false);
+  const [reposTruncated, setReposTruncated] = useState(false);
+  const [pinnedInstallationId, setPinnedInstallationId] = useState<string | undefined>(undefined);
   const [selectedRepo, setSelectedRepo] = useState<GitHubRepoOption | null>(null);
   const [branches, setBranches] = useState<GitHubBranchOption[]>([]);
+  const [branchSearch, setBranchSearch] = useState('');
   const [branchesLoading, setBranchesLoading] = useState(false);
   const [branchesError, setBranchesError] = useState<string | null>(null);
   const [selectedBranch, setSelectedBranch] = useState<string | null>(null);
 
-  const activeInstallation =
-    githubStatus?.installations.find((i) => i.installationId === selectedInstallationId) ??
-    githubStatus?.installations[0] ??
-    null;
-
-  const filteredRepos = repos.filter(
-    (r) => !repoSearch.trim() || r.fullName.toLowerCase().includes(repoSearch.trim().toLowerCase()),
-  );
+  const installations = githubStatus?.installations ?? [];
 
   const loadGithubStatus = async (): Promise<GitHubStatusResponse | null> => {
     setGithubLoading(true);
@@ -127,8 +146,9 @@ function NewScanContent() {
     try {
       const status = await apiFetch<GitHubStatusResponse>('/api/github/status');
       setGithubStatus(status);
-      if (!status.installations.some((i) => i.installationId === selectedInstallationId)) {
-        setSelectedInstallationId(status.installations[0]?.installationId);
+      if (status.installations.length === 0) setInstallFilter('');
+      else if (installFilter && !status.installations.some((i) => i.installationId === installFilter)) {
+        setInstallFilter('');
       }
       return status;
     } catch (err) {
@@ -139,22 +159,41 @@ function NewScanContent() {
     }
   };
 
-  const loadRepositories = async (installationId: string) => {
+  const loadRepositories = async (options: {
+    page?: number;
+    q?: string;
+    installationId?: string;
+    refresh?: boolean;
+  } = {}) => {
+    const page = options.page ?? 1;
     setReposLoading(true);
     setReposError(null);
     try {
+      const params = new URLSearchParams({ page: String(page), perPage: '100' });
+      if (options.installationId) params.set('installationId', options.installationId);
+      if (options.q?.trim()) params.set('q', options.q.trim());
+      if (options.refresh) params.set('refresh', 'true');
       const res = await apiFetch<{
         repositories: GitHubRepoOption[];
         totalCount: number;
-        filteredCount: number;
-      }>(`/api/github/repositories?installationId=${encodeURIComponent(installationId)}`);
-      setRepos(res.repositories);
+        hasMore: boolean;
+        truncated: boolean;
+        errors: GitHubRepoError[];
+      }>(`/api/github/repositories?${params.toString()}`);
+      setRepos((prev) => {
+        if (page === 1) return res.repositories;
+        const seen = new Set(prev.map((r) => r.id));
+        return [...prev, ...res.repositories.filter((r) => !seen.has(r.id))];
+      });
       setReposTotalCount(res.totalCount);
+      setHasMoreRepos(res.hasMore);
+      setReposTruncated(res.truncated);
+      setRepoErrors(res.errors ?? []);
     } catch (err) {
       const apiErr = err as { status?: number; message?: string; details?: unknown };
       if (apiErr.status === 403 || apiErr.status === 401) {
         setReposError('GitHub connection was revoked or is inaccessible. Reconnect GitHub to continue.');
-        setSelectedInstallationId(undefined);
+        setRepoErrors([]);
         void loadGithubStatus();
       } else if (apiErr.status === 429) {
         const retry = (apiErr.details as { retryAfterSeconds?: number } | undefined)?.retryAfterSeconds;
@@ -167,13 +206,17 @@ function NewScanContent() {
     }
   };
 
-  const loadBranches = async (installationId: string, repo: GitHubRepoOption) => {
+  const loadBranches = async (installationId: string | null, repo: GitHubRepoOption) => {
     setBranchesLoading(true);
     setBranchesError(null);
     setSelectedBranch(null);
+    setBranchSearch('');
     try {
+      const params = new URLSearchParams();
+      if (installationId) params.set('installationId', installationId);
+      const query = params.toString() ? `?${params.toString()}` : '';
       const res = await apiFetch<{ repository: GitHubRepoOption; branches: GitHubBranchOption[] }>(
-        `/api/github/repositories/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/branches?installationId=${encodeURIComponent(installationId)}`,
+        `/api/github/repositories/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/branches${query}`,
       );
       setBranches(res.branches);
       const defaultBranch = res.branches.find((b) => b.name === res.repository.defaultBranch);
@@ -181,7 +224,7 @@ function NewScanContent() {
     } catch (err) {
       const apiErr = err as { status?: number; message?: string };
       if (apiErr.status === 403 || apiErr.status === 404) {
-        setBranchesError('This repository is not accessible to the connected GitHub installation.');
+        setBranchesError('This repository is not accessible to any connected GitHub installation. Check repository access in GitHub App settings.');
       } else {
         setBranchesError(apiErr.message ?? 'Unable to load branches from GitHub.');
       }
@@ -193,8 +236,15 @@ function NewScanContent() {
   useEffect(() => {
     const connected = searchParams.get('github');
     const reason = searchParams.get('reason');
+    const connectedInstallationId = searchParams.get('installationId');
     if (connected === 'connected') {
-      setGithubNotice('GitHub App connected. Select a repository and branch, or enter a URL manually.');
+      const account = searchParams.get('account');
+      setGithubNotice(
+        account
+          ? `Connected @${account}. Browse all authorized personal and organization repositories below, or enter a URL manually.`
+          : 'GitHub App connected. Select a repository and branch, or enter a URL manually.',
+      );
+      if (connectedInstallationId) setInstallFilter('');
       setBrowseOpen(true);
     } else if (connected === 'error') {
       setGithubConnectError(GITHUB_CALLBACK_REASONS[reason ?? ''] ?? 'GitHub connection failed.');
@@ -204,11 +254,50 @@ function NewScanContent() {
   }, []);
 
   useEffect(() => {
-    if (browseOpen && activeInstallation) {
-      void loadRepositories(activeInstallation.installationId);
-    }
+    if (!browseOpen) return;
+    const timer = setTimeout(() => {
+      void loadRepositories({ page: 1, q: repoSearch, installationId: installFilter || undefined });
+    }, 200);
+    return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [browseOpen, activeInstallation?.installationId]);
+  }, [browseOpen, repoSearch, installFilter]);
+
+  const groupedRepos = useMemo(() => {
+    const needle = repoSearch.trim().toLowerCase();
+    const groups = new Map<
+      string,
+      {
+        owner: string;
+        ownerType: string;
+        avatarUrl: string | null;
+        configureUrl: string | null;
+        repos: GitHubRepoOption[];
+      }
+    >();
+    for (const repo of repos) {
+      if (needle && !repo.fullName.toLowerCase().includes(needle) && !(repo.description ?? '').toLowerCase().includes(needle)) {
+        continue;
+      }
+      const key = repo.owner.toLowerCase();
+      let group = groups.get(key);
+      if (!group) {
+        group = {
+          owner: repo.owner,
+          ownerType: repo.ownerType,
+          avatarUrl: repo.ownerAvatarUrl,
+          configureUrl: repo.configureUrl,
+          repos: [],
+        };
+        groups.set(key, group);
+      }
+      group.repos.push(repo);
+    }
+    return Array.from(groups.values()).sort((a, b) => a.owner.localeCompare(b.owner, undefined, { sensitivity: 'base' }));
+  }, [repos, repoSearch]);
+
+  const visibleBranches = branchSearch.trim()
+    ? branches.filter((b) => b.name.toLowerCase().includes(branchSearch.trim().toLowerCase()))
+    : branches;
 
   const handleConnectGithub = async () => {
     setGithubConnectError(null);
@@ -221,28 +310,29 @@ function NewScanContent() {
     }
   };
 
-  const handleDisconnectGithub = async () => {
-    if (!activeInstallation) return;
+  const handleDisconnectGithub = async (installationId: string) => {
     setGithubConnectError(null);
     try {
-      await apiFetch(`/api/github/installations/${encodeURIComponent(activeInstallation.installationId)}`, {
+      await apiFetch(`/api/github/installations/${encodeURIComponent(installationId)}`, {
         method: 'DELETE',
       });
-      setSelectedInstallationId(undefined);
+      if (pinnedInstallationId === installationId) setPinnedInstallationId(undefined);
+      if (installFilter === installationId) setInstallFilter('');
       setSelectedRepo(null);
-      setBrowseOpen(false);
+      setSelectedBranch(null);
       setGithubNotice(null);
       await loadGithubStatus();
+      if (browseOpen) void loadRepositories({ page: 1, q: repoSearch });
     } catch (err) {
       setGithubConnectError(err instanceof Error ? err.message : 'Unable to disconnect GitHub.');
     }
   };
 
   const handleConfirmRepo = () => {
-    if (!selectedRepo || !selectedBranch || !activeInstallation) return;
+    if (!selectedRepo || !selectedBranch) return;
     setRepoUrl(selectedRepo.htmlUrl);
     setBranch(selectedBranch);
-    setSelectedInstallationId(activeInstallation.installationId);
+    setPinnedInstallationId(selectedRepo.installationId ?? undefined);
     setBrowseOpen(false);
     setError(null);
   };
@@ -308,7 +398,7 @@ function NewScanContent() {
           sourceType: tab === 'ZIP_UPLOAD' ? 'ZIP_UPLOAD' : 'GITHUB',
           repositoryUrl: tab === 'GITHUB' ? repoUrl : undefined,
           branch: tab === 'GITHUB' ? branch : undefined,
-          installationId: tab === 'GITHUB' ? selectedInstallationId : undefined,
+          installationId: tab === 'GITHUB' ? pinnedInstallationId : undefined,
           artifactKey,
           enableAiEnrichment: enableAi,
         }),
@@ -446,62 +536,90 @@ function NewScanContent() {
             security, secret, dependency, and configuration analyzers without executing repository scripts.
           </p>
 
-          {/* GitHub App authorization & repository/branch selection */}
+          {/* GitHub App authorization & unified personal/organization repository selection */}
           <div className="rounded border border-pl-border bg-pl-bg p-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <p className="text-xs font-medium text-pl-text">GitHub Account</p>
+                <p className="text-xs font-medium text-pl-text">GitHub Accounts &amp; Organizations</p>
                 <p className="mt-0.5 text-[11px] text-pl-muted">
-                  Connect a read-only GitHub App to browse repositories and scan private code. Manual URL entry works
-                  without connecting.
+                  Install the read-only GitHub App on your personal account and any organizations you manage. Only
+                  repositories authorized by those installations appear. Manual URL entry works without connecting.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 {githubLoading && <span className="text-[11px] text-pl-muted">Checking connection...</span>}
-                {activeInstallation ? (
-                  <>
-                    <span className="inline-flex items-center gap-1.5 rounded border border-pl-border px-2.5 py-1.5 text-xs text-pl-text">
-                      <Check className="h-3.5 w-3.5" style={{ color: 'var(--pl-accent-link)' }} />
-                      @{activeInstallation.accountLogin}
-                      <span className="font-mono text-[10px] text-pl-faint">
-                        ({activeInstallation.repositorySelection.toLowerCase()})
-                      </span>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setBrowseOpen((open) => !open)}
-                      className="rounded border border-pl-border px-3 py-1.5 text-xs text-pl-text hover:border-[var(--pl-accent)]"
-                    >
-                      {browseOpen ? 'Hide repositories' : 'Browse repositories'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleDisconnectGithub}
-                      className="rounded border border-pl-border px-3 py-1.5 text-xs text-pl-muted hover:text-pl-text"
-                    >
-                      Disconnect
-                    </button>
-                  </>
-                ) : (
+                {githubStatus?.configured && (
                   <button
                     type="button"
                     onClick={handleConnectGithub}
-                    disabled={!githubStatus?.configured}
-                    title={!githubStatus?.configured ? 'Configure the GitHub App on the API first' : undefined}
-                    className="rounded border px-3 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50"
+                    className="rounded border px-3 py-1.5 text-xs font-medium"
                     style={{ borderColor: 'var(--pl-accent)', color: 'var(--pl-accent-link)' }}
                   >
-                    Connect GitHub
+                    {installations.length > 0 ? 'Install on another account / organization' : 'Connect GitHub'}
+                  </button>
+                )}
+                {installations.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setBrowseOpen((open) => !open)}
+                    className="rounded border border-pl-border px-3 py-1.5 text-xs text-pl-text hover:border-[var(--pl-accent)]"
+                  >
+                    {browseOpen ? 'Hide repositories' : `Browse repositories (${installations.length} connected)`}
                   </button>
                 )}
               </div>
             </div>
+
+            {installations.length > 0 && (
+              <div className="mt-3 flex flex-wrap gap-2">
+                {installations.map((i) => (
+                  <div
+                    key={i.installationId}
+                    className="inline-flex flex-wrap items-center gap-2 rounded border border-pl-border px-2.5 py-1.5 text-xs text-pl-text"
+                  >
+                    <Check className="h-3.5 w-3.5" style={{ color: 'var(--pl-accent-link)' }} />
+                    <span>@{i.accountLogin}</span>
+                    <span className="rounded bg-pl-panel px-1.5 py-0.5 font-mono text-[10px] text-pl-muted">
+                      {i.accountType === 'User' ? 'Personal' : 'Organization'}
+                    </span>
+                    <span className="font-mono text-[10px] text-pl-faint">
+                      {i.repositorySelection.toLowerCase()}
+                    </span>
+                    {i.configureUrl && (
+                      <a
+                        href={i.configureUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-[10px] underline"
+                        style={{ color: 'var(--pl-accent-link)' }}
+                        title="Manage repository access in GitHub"
+                      >
+                        Configure
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleDisconnectGithub(i.installationId)}
+                      className="text-[10px] text-pl-muted underline hover:text-pl-text"
+                    >
+                      Disconnect
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {githubStatus && !githubStatus.configured && (
               <p className="mt-3 text-[11px] text-pl-muted">
                 GitHub App authorization is not configured on this server. Set{' '}
                 <span className="font-mono text-pl-text">{githubStatus.requiredEnvVars.join(', ')}</span> in the API
                 environment to enable one-click installation; public repository URLs below still work.
+              </p>
+            )}
+
+            {githubStatus?.reconciliationWarning && (
+              <p className="mt-3 text-[11px] text-pl-muted" role="status">
+                {githubStatus.reconciliationWarning}
               </p>
             )}
 
@@ -515,42 +633,47 @@ function NewScanContent() {
               </p>
             )}
 
-            {browseOpen && activeInstallation && (
+            {browseOpen && (
               <div className="mt-4 space-y-3 border-t border-pl-border pt-4">
-                {githubStatus && githubStatus.installations.length > 1 && (
-                  <div>
-                    <label htmlFor="gh-installation" className="mb-1 block text-[11px] text-pl-muted">
-                      Connected installation
-                    </label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative min-w-[200px] flex-1">
+                    <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-pl-faint" />
+                    <input
+                      type="search"
+                      value={repoSearch}
+                      onChange={(e) => setRepoSearch(e.target.value)}
+                      className="pl-input pl-9 text-xs"
+                      placeholder="Search personal & organization repositories..."
+                      aria-label="Search accessible repositories"
+                    />
+                  </div>
+                  {installations.length > 1 && (
                     <select
-                      id="gh-installation"
-                      value={activeInstallation.installationId}
+                      aria-label="Filter by connected account or organization"
+                      value={installFilter}
                       onChange={(e) => {
-                        setSelectedInstallationId(e.target.value);
+                        setInstallFilter(e.target.value);
                         setSelectedRepo(null);
                         setSelectedBranch(null);
                       }}
-                      className="pl-input max-w-sm text-xs"
+                      className="pl-input max-w-xs text-xs"
                     >
-                      {githubStatus.installations.map((i) => (
+                      <option value="">All connected accounts &amp; organizations</option>
+                      {installations.map((i) => (
                         <option key={i.installationId} value={i.installationId}>
-                          @{i.accountLogin} ({i.accountType})
+                          @{i.accountLogin} ({i.accountType === 'User' ? 'Personal' : 'Organization'})
                         </option>
                       ))}
                     </select>
-                  </div>
-                )}
-
-                <div className="relative">
-                  <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-pl-faint" />
-                  <input
-                    type="search"
-                    value={repoSearch}
-                    onChange={(e) => setRepoSearch(e.target.value)}
-                    className="pl-input pl-9 text-xs"
-                    placeholder="Search accessible repositories..."
-                    aria-label="Search accessible repositories"
-                  />
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void loadRepositories({ page: 1, q: repoSearch, installationId: installFilter || undefined, refresh: true })}
+                    disabled={reposLoading}
+                    className="inline-flex items-center gap-1 rounded border border-pl-border px-3 py-2 text-xs text-pl-text hover:border-[var(--pl-accent)] disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${reposLoading ? 'animate-spin' : ''}`} /> Refresh
+                  </button>
                 </div>
 
                 {reposError && (
@@ -558,7 +681,7 @@ function NewScanContent() {
                     <span>{reposError}</span>
                     <button
                       type="button"
-                      onClick={() => void loadRepositories(activeInstallation.installationId)}
+                      onClick={() => void loadRepositories({ page: 1, q: repoSearch, installationId: installFilter || undefined })}
                       className="inline-flex items-center gap-1 underline"
                     >
                       <RefreshCw className="h-3 w-3" /> Retry
@@ -566,51 +689,131 @@ function NewScanContent() {
                   </div>
                 )}
 
-                {reposLoading ? (
-                  <p className="text-[11px] text-pl-muted">Loading repositories from GitHub...</p>
-                ) : !reposError ? (
-                  filteredRepos.length === 0 ? (
-                    <p className="text-[11px] text-pl-muted">
-                      {reposTotalCount === 0
-                        ? 'No repositories are visible to this GitHub App installation. Check selected repositories in GitHub App settings.'
-                        : 'No repositories match your search.'}
-                    </p>
-                  ) : (
-                    <div className="max-h-56 space-y-1.5 overflow-y-auto rounded border border-pl-border p-2">
-                      {filteredRepos.map((repo) => {
-                        const active = selectedRepo?.id === repo.id;
-                        return (
+                {repoErrors.length > 0 && (
+                  <div className="space-y-2">
+                    {repoErrors.map((err, idx) => (
+                      <div
+                        key={`${err.installationId ?? err.reason}-${idx}`}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded border border-pl-border bg-pl-panel p-3 text-[11px] text-pl-muted"
+                      >
+                        <span>
+                          {err.accountLogin ? `@${err.accountLogin}: ` : ''}
+                          {err.message}
+                          {err.retryAfterSeconds ? ` (retry after ${err.retryAfterSeconds}s)` : ''}
+                        </span>
+                        {err.reason === 'NO_INSTALLATION' ? (
                           <button
-                            key={repo.id}
                             type="button"
-                            onClick={() => {
-                              setSelectedRepo(repo);
-                              void loadBranches(activeInstallation.installationId, repo);
-                            }}
-                            className="flex w-full items-center justify-between gap-3 rounded px-2.5 py-2 text-left text-xs hover:bg-[var(--pl-accent-subtle)]"
-                            style={active ? { backgroundColor: 'var(--pl-accent-subtle)' } : undefined}
+                            onClick={handleConnectGithub}
+                            className="underline"
+                            style={{ color: 'var(--pl-accent-link)' }}
                           >
-                            <span className="min-w-0 truncate text-pl-text">
-                              {repo.fullName}
-                              {repo.description && (
-                                <span className="ml-2 text-pl-faint">— {repo.description}</span>
-                              )}
-                            </span>
-                            <span className="flex shrink-0 items-center gap-2 font-mono text-[10px] text-pl-faint">
-                              <span>{repo.private ? 'PRIVATE' : 'PUBLIC'}</span>
-                              <span>{repo.defaultBranch}</span>
-                            </span>
+                            Install Prooflayer on GitHub →
                           </button>
-                        );
-                      })}
-                    </div>
-                  )
+                        ) : err.configureUrl ? (
+                          <a
+                            href={err.configureUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="underline"
+                            style={{ color: 'var(--pl-accent-link)' }}
+                          >
+                            Configure in GitHub →
+                          </a>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {reposLoading && repos.length === 0 ? (
+                  <p className="text-[11px] text-pl-muted">Loading authorized repositories from GitHub...</p>
+                ) : !reposError && groupedRepos.length === 0 ? (
+                  <div className="rounded border border-pl-border bg-pl-panel p-3 text-[11px] text-pl-muted">
+                    {reposTotalCount === 0 && !repoSearch.trim() ? (
+                      <>
+                        No repositories are authorized through the connected GitHub App installations. If an organization
+                        repository is missing, install Prooflayer on that organization or grant additional repositories in
+                        GitHub App settings.{' '}
+                        <button type="button" onClick={handleConnectGithub} className="underline" style={{ color: 'var(--pl-accent-link)' }}>
+                          Add an installation →
+                        </button>
+                      </>
+                    ) : (
+                      'No repositories match your search.'
+                    )}
+                  </div>
+                ) : !reposError ? (
+                  <div className="max-h-72 space-y-3 overflow-y-auto rounded border border-pl-border p-2">
+                    {groupedRepos.map((group) => (
+                      <div key={group.owner}>
+                        <div className="flex items-center gap-2 border-b border-pl-border px-2 py-1.5 text-[11px] font-medium text-pl-text">
+                          <span>@{group.owner}</span>
+                          <span className="rounded bg-pl-panel px-1.5 py-0.5 font-mono text-[10px] text-pl-muted">
+                            {group.ownerType === 'User' ? 'Personal account' : 'Organization'}
+                          </span>
+                          <span className="font-mono text-[10px] text-pl-faint">{group.repos.length}</span>
+                        </div>
+                        <div className="mt-1 space-y-1">
+                          {group.repos.map((repo) => {
+                            const active = selectedRepo?.id === repo.id;
+                            return (
+                              <button
+                                key={repo.id}
+                                type="button"
+                                onClick={() => {
+                                  setSelectedRepo(repo);
+                                  void loadBranches(repo.installationId, repo);
+                                }}
+                                className="flex w-full items-center justify-between gap-3 rounded px-2.5 py-2 text-left text-xs hover:bg-[var(--pl-accent-subtle)]"
+                                style={active ? { backgroundColor: 'var(--pl-accent-subtle)' } : undefined}
+                              >
+                                <span className="min-w-0 truncate text-pl-text">
+                                  <span className="font-medium">{repo.name}</span>
+                                  {repo.description && (
+                                    <span className="ml-2 text-pl-faint">— {repo.description}</span>
+                                  )}
+                                </span>
+                                <span className="flex shrink-0 items-center gap-2 font-mono text-[10px] text-pl-faint">
+                                  <span>{repo.private ? 'PRIVATE' : 'PUBLIC'}</span>
+                                  <span>{repo.defaultBranch}</span>
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 ) : null}
+
+                {!reposError && (hasMoreRepos || reposTruncated) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-pl-muted">
+                    <span>
+                      Showing {repos.length} of {reposTotalCount} authorized repositories
+                      {reposTruncated ? ' (some installations have more repositories; use search to narrow results)' : ''}
+                    </span>
+                    {hasMoreRepos && (
+                      <button
+                        type="button"
+                        onClick={() => void loadRepositories({ page: Math.floor(repos.length / 100) + 1, q: repoSearch, installationId: installFilter || undefined })}
+                        disabled={reposLoading}
+                        className="underline disabled:opacity-50"
+                        style={{ color: 'var(--pl-accent-link)' }}
+                      >
+                        Load more
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 {selectedRepo && (
                   <div className="rounded border border-pl-border bg-pl-panel p-3">
                     <p className="text-xs font-medium text-pl-text">
                       Branch for <span className="font-mono">{selectedRepo.fullName}</span>
+                      <span className="ml-2 font-mono text-[10px] text-pl-faint">
+                        ({selectedRepo.private ? 'PRIVATE' : 'PUBLIC'} · via @{selectedRepo.installationAccount ?? selectedRepo.owner})
+                      </span>
                     </p>
                     {branchesLoading ? (
                       <p className="mt-2 text-[11px] text-pl-muted">Loading branches...</p>
@@ -619,28 +822,40 @@ function NewScanContent() {
                     ) : branches.length === 0 ? (
                       <p className="mt-2 text-[11px] text-pl-muted">No branches found in this repository.</p>
                     ) : (
-                      <div className="mt-2 flex flex-wrap items-center gap-2">
-                        <select
-                          value={selectedBranch ?? ''}
-                          onChange={(e) => setSelectedBranch(e.target.value)}
-                          className="pl-input max-w-xs text-xs"
-                          aria-label="Select branch"
-                        >
-                          {branches.map((b) => (
-                            <option key={b.name} value={b.name}>
-                              {b.name} ({b.commitSha.slice(0, 7)})
-                            </option>
-                          ))}
-                        </select>
-                        <button
-                          type="button"
-                          onClick={handleConfirmRepo}
-                          disabled={!selectedBranch}
-                          className="inline-flex items-center gap-1 rounded px-3 py-2 text-xs font-medium disabled:opacity-50"
-                          style={{ backgroundColor: 'var(--pl-accent)', color: '#101418' }}
-                        >
-                          <Check className="h-3.5 w-3.5" /> Use selected repository
-                        </button>
+                      <div className="mt-2 space-y-2">
+                        {branches.length > 10 && (
+                          <input
+                            type="search"
+                            value={branchSearch}
+                            onChange={(e) => setBranchSearch(e.target.value)}
+                            className="pl-input max-w-xs text-xs"
+                            placeholder="Filter branches..."
+                            aria-label="Filter branches"
+                          />
+                        )}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <select
+                            value={selectedBranch ?? ''}
+                            onChange={(e) => setSelectedBranch(e.target.value)}
+                            className="pl-input max-w-xs text-xs"
+                            aria-label="Select branch"
+                          >
+                            {visibleBranches.map((b) => (
+                              <option key={b.name} value={b.name}>
+                                {b.name} ({b.commitSha.slice(0, 7)})
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={handleConfirmRepo}
+                            disabled={!selectedBranch}
+                            className="inline-flex items-center gap-1 rounded px-3 py-2 text-xs font-medium disabled:opacity-50"
+                            style={{ backgroundColor: 'var(--pl-accent)', color: '#101418' }}
+                          >
+                            <Check className="h-3.5 w-3.5" /> Use selected repository
+                          </button>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -648,11 +863,14 @@ function NewScanContent() {
               </div>
             )}
 
-            {selectedRepo && !browseOpen && selectedInstallationId && (
+            {selectedRepo && !browseOpen && pinnedInstallationId && (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded border border-pl-border px-3 py-2 text-[11px] text-pl-text">
                 <span>
                   Connected selection: <span className="font-mono">{selectedRepo.fullName}</span> @{' '}
                   <span className="font-mono">{selectedBranch}</span>
+                  <span className="ml-2 text-pl-faint">
+                    ({selectedRepo.private ? 'PRIVATE' : 'PUBLIC'} · installation {pinnedInstallationId})
+                  </span>
                 </span>
                 <button
                   type="button"
@@ -679,7 +897,7 @@ function NewScanContent() {
                 onChange={(e) => {
                   setRepoUrl(e.target.value);
                   if (selectedRepo && e.target.value.trim() !== selectedRepo.htmlUrl) {
-                    setSelectedInstallationId(undefined);
+                    setPinnedInstallationId(undefined);
                     setSelectedRepo(null);
                     setSelectedBranch(null);
                   }
