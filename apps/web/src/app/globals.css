@@ -9,17 +9,17 @@
   body {
     background-color: var(--pl-bg-primary);
     color: var(--pl-text-primary);
-    font-family: var(--font-inter), 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    font-family: 'Inter Variable', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
     -webkit-font-smoothing: antialiased;
   }
 
   h1, h2, h3, h4, h5, h6 {
-    font-family: var(--font-geist), 'Geist', -apple-system, BlinkMacSystemFont, sans-serif;
+    font-family: var(--font-geist-sans), 'Geist', -apple-system, BlinkMacSystemFont, sans-serif;
     letter-spacing: -0.02em;
   }
 
   code, pre, kbd {
-    font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, monospace;
+    font-family: var(--font-geist-mono), 'JetBrains Mono', ui-monospace, monospace;
   }
 
   *:focus-visible {
