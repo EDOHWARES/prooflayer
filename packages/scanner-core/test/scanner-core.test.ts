@@ -1,11 +1,17 @@
 import { createWriteStream } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import archiver from 'archiver';
 import { describe, expect, it } from 'vitest';
 import { detectTechStack } from '../src/stack-detector.js';
-import { extractZipSafely, UnsafeArchiveError } from '../src/archive.js';
+import {
+  DEFAULT_ARCHIVE_LIMITS,
+  extractZipSafely,
+  parseUploadArtifactKey,
+  UnsafeArchiveError,
+  validateZipBuffer,
+} from '../src/archive.js';
 
 async function buildTestZip(zipPath: string, entries: Array<{ name: string; content: string }>): Promise<void> {
   await new Promise<void>((resolve, reject) => {
@@ -68,6 +74,88 @@ describe('@prooflayer/scanner-core', () => {
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }
+  });
+
+  it('unwraps nested GitHub/macOS wrapper folders and ignores vendor/metadata entries', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'pl-nested-zip-'));
+    try {
+      const zipPath = join(workDir, 'repo.zip');
+      const destDir = join(workDir, 'extracted');
+      await buildTestZip(zipPath, [
+        { name: '__MACOSX/._package.json', content: 'metadata' },
+        { name: 'owner-repo/package.json', content: JSON.stringify({ dependencies: { express: '4.0.0' } }) },
+        { name: 'owner-repo/.DS_Store', content: 'metadata' },
+        { name: 'owner-repo/node_modules/evil/index.js', content: 'ignored' },
+        { name: 'owner-repo/.git/config', content: 'ignored' },
+        { name: 'owner-repo/src/index.js', content: 'console.log("hello");' },
+      ]);
+
+      const validation = await validateZipBuffer(await readFile(zipPath));
+      expect(validation.extractedFiles).toBe(2);
+      expect(validation.skippedEntries).toHaveLength(4);
+
+      const result = await extractZipSafely(zipPath, destDir);
+      expect(result.unwrappedRoots).toEqual(['owner-repo']);
+      expect(result.extractedFiles).toBe(2);
+
+      expect(await readFile(join(destDir, 'package.json'), 'utf8')).toContain('express');
+      expect(await readFile(join(destDir, 'src/index.js'), 'utf8')).toContain('hello');
+      expect(await readdir(destDir)).not.toContain('__MACOSX');
+      expect(await readdir(destDir)).not.toContain('owner-repo');
+
+      const stack = await detectTechStack(destDir);
+      expect(stack.frameworks).toContain('Express');
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('blocks symlink entries, zip bombs, empty archives and excessive depth at validation time', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'pl-unsafe-zip-'));
+    try {
+      const symlinkZip = join(workDir, 'symlink.zip');
+      await new Promise<void>((resolve, reject) => {
+        const output = createWriteStream(symlinkZip);
+        const archive = archiver('zip');
+        output.on('close', () => resolve());
+        archive.on('error', reject);
+        archive.pipe(output);
+        archive.symlink('link', '/etc/passwd');
+        archive.append('console.log(1);', { name: 'index.js' });
+        void archive.finalize();
+      });
+      await expect(validateZipBuffer(await readFile(symlinkZip))).rejects.toThrow(/symbolic link/);
+      await expect(extractZipSafely(symlinkZip, join(workDir, 'out'))).rejects.toThrow(/symbolic link/);
+
+      const bombZip = join(workDir, 'bomb.zip');
+      await buildTestZip(bombZip, [{ name: 'big.txt', content: 'A'.repeat(2000) }]);
+      const tightLimits = { ...DEFAULT_ARCHIVE_LIMITS, maxUncompressedBytes: 500 };
+      await expect(validateZipBuffer(await readFile(bombZip), tightLimits)).rejects.toThrow(UnsafeArchiveError);
+      await expect(
+        extractZipSafely(bombZip, join(workDir, 'out-bomb'), tightLimits),
+      ).rejects.toThrow(UnsafeArchiveError);
+
+      const deepZip = join(workDir, 'deep.zip');
+      await buildTestZip(deepZip, [{ name: 'a/b/c/d/e/f/index.js', content: 'ok' }]);
+      await expect(
+        validateZipBuffer(await readFile(deepZip), { ...DEFAULT_ARCHIVE_LIMITS, maxDepth: 3 }),
+      ).rejects.toThrow(/directory depth/);
+
+      const emptyZip = join(workDir, 'empty.zip');
+      await buildTestZip(emptyZip, []);
+      await expect(validateZipBuffer(await readFile(emptyZip))).rejects.toThrow(/no extractable source files/);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('only accepts server-generated upload artifact keys', () => {
+    expect(parseUploadArtifactKey('uploads/org_123/1767240000000-abcdef123456.zip')).toEqual({
+      organizationId: 'org_123',
+    });
+    expect(parseUploadArtifactKey('uploads/org_123/../../../etc/passwd')).toBeNull();
+    expect(parseUploadArtifactKey('uploads/org-1/test.zip')).toBeNull();
+    expect(parseUploadArtifactKey('uploads/org_123/1767240000000-abcdef123456.zip/../secret')).toBeNull();
   });
 });
 

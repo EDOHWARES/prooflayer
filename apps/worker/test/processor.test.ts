@@ -108,11 +108,15 @@ vi.mock('@prooflayer/scanner-core', async (importOriginal) => ({
   })),
   createIsolatedWorkspace: vi.fn(async () => workspaceMock),
   detectTechStack: vi.fn(async () => ({ languages: ['TypeScript'], frameworks: ['Express'] })),
-  extractZipSafely: vi.fn(async () => ({ skippedEntries: [] })),
+  extractZipSafely: vi.fn(async () => ({ skippedEntries: [], unwrappedRoots: [] })),
 }));
 vi.mock('@prooflayer/scanner-adapters', () => scannersMock);
-vi.mock('../src/artifact-loader.js', () => ({ downloadArtifactBytes: vi.fn(async () => Buffer.from('PK\x03\x04')) }));
+vi.mock('../src/artifact-loader.js', () => ({
+  downloadArtifactBytes: vi.fn(async () => Buffer.from('PK\x03\x04')),
+  deleteUploadArtifact: vi.fn(async () => undefined),
+}));
 
+import { deleteUploadArtifact, downloadArtifactBytes } from '../src/artifact-loader.js';
 import { processScanJob } from '../src/processor.js';
 
 const baseScan = {
@@ -178,7 +182,7 @@ describe('Prooflayer worker scan lifecycle', () => {
     expect(statuses).toContain('PREPARING');
     expect(statuses).toContain('SCANNING');
     expect(statuses).toContain('ANALYZING');
-    expect(statuses.at(-1)).toBe('COMPLETED');
+    expect(statuses.filter(Boolean).at(-1)).toBe('COMPLETED');
 
     expect(prismaMock.scannerExecution.create).toHaveBeenCalledWith({
       data: expect.objectContaining({ scannerName: 'prooflayer-static', findingsCount: 1, status: 'COMPLETED' }),
@@ -199,6 +203,12 @@ describe('Prooflayer worker scan lifecycle', () => {
     });
     expect(prismaMock.notification.create).toHaveBeenCalledOnce();
     expect(workspaceMock.cleanup).toHaveBeenCalledOnce();
+    expect(downloadArtifactBytes).toHaveBeenCalledWith(baseScan.artifactKey);
+    expect(deleteUploadArtifact).toHaveBeenCalledWith(baseScan.artifactKey);
+    expect(prismaMock.scan.update).toHaveBeenCalledWith({
+      where: { id: 'scan-1' },
+      data: { artifactDeletedAt: expect.any(Date) },
+    });
   });
 
   it('records UNAVAILABLE external scanners as warnings rather than fabricating findings', async () => {
@@ -213,8 +223,10 @@ describe('Prooflayer worker scan lifecycle', () => {
     });
 
     expect(prismaMock.scannerExecution.create).toHaveBeenCalledTimes(5);
-    const finalUpdate = prismaMock.scan.update.mock.calls.at(-1)?.[0] as { data: { warnings: string[] } };
-    expect(finalUpdate.data.warnings.some((w) => w.includes('semgrep binary not installed'))).toBe(true);
+    const warningUpdates = prismaMock.scan.update.mock.calls
+      .map((call: [{ data: { warnings?: string[] } }]) => call[0].data.warnings)
+      .filter((warnings: string[] | undefined): warnings is string[] => Array.isArray(warnings));
+    expect(warningUpdates.at(-1)?.some((w) => w.includes('semgrep binary not installed'))).toBe(true);
   });
 
   it('blocks uncontrolled live DAST without verified ownership and active authorization', async () => {

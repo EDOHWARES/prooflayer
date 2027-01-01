@@ -18,6 +18,7 @@ import {
   getRepositoryMetadata,
   listRepositoryBranchesAllPages,
   parseGitHubRepositoryUrl,
+  parseUploadArtifactKey,
 } from '@prooflayer/scanner-core';
 import { TriggerLiveScanSchema, TriggerSourceScanSchema } from '@prooflayer/shared';
 import type { Response } from 'express';
@@ -115,8 +116,14 @@ export class ScansController {
       body.commitSha = expectedCommitSha;
     }
 
-    if ((body.sourceType === 'ZIP_UPLOAD' || body.sourceType === 'CLI') && !body.artifactKey) {
-      throw new BadRequestException('An uploaded archive artifactKey is required');
+    if (body.sourceType === 'ZIP_UPLOAD' || body.sourceType === 'CLI') {
+      if (!body.artifactKey) {
+        throw new BadRequestException('An uploaded archive artifactKey is required');
+      }
+      const parsedKey = parseUploadArtifactKey(body.artifactKey);
+      if (!parsedKey || parsedKey.organizationId !== req.auth!.organizationId) {
+        throw new BadRequestException('Invalid archive artifact for this organization');
+      }
     }
 
     const scan = await prisma.scan.create({

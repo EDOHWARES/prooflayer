@@ -11,11 +11,12 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { createHash, randomBytes } from 'node:crypto';
 import type { Express } from 'express';
 import multer from 'multer';
+import { resolveArchiveLimits, UnsafeArchiveError, validateZipBuffer } from '@prooflayer/scanner-core';
 import { AuditService } from '../../common/audit.service.js';
 import { AuthenticatedRequest, AuthGuard, RequireRoles, RolesGuard } from '../../common/auth.guard.js';
 import { StorageService } from '../../common/storage.service.js';
 
-const MAX_UPLOAD_BYTES = Number(process.env.MAX_UPLOAD_SIZE_MB ?? 50) * 1024 * 1024;
+const ARCHIVE_LIMITS = resolveArchiveLimits();
 
 @Controller('api/uploads')
 @UseGuards(AuthGuard, RolesGuard)
@@ -30,7 +31,7 @@ export class UploadsController {
   @UseInterceptors(
     FileInterceptor('file', {
       storage: multer.memoryStorage(),
-      limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 },
+      limits: { fileSize: ARCHIVE_LIMITS.maxCompressedBytes, files: 1 },
     }),
   )
   async uploadZip(@Req() req: AuthenticatedRequest, @UploadedFile() file?: Express.Multer.File) {
@@ -47,6 +48,15 @@ export class UploadsController {
 
     if (!isZipMagic) {
       throw new BadRequestException('Uploaded file does not have a valid ZIP signature');
+    }
+
+    try {
+      await validateZipBuffer(file.buffer, ARCHIVE_LIMITS);
+    } catch (err) {
+      if (err instanceof UnsafeArchiveError) {
+        throw new BadRequestException(err.message);
+      }
+      throw err;
     }
 
     const sha256 = createHash('sha256').update(file.buffer).digest('hex');

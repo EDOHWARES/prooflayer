@@ -21,12 +21,13 @@ import {
   getRepositoryMetadata,
   GitHubApiError,
   parseGitHubRepositoryUrl,
+  resolveArchiveLimits,
   resolveInstallationAccessToken,
 } from '@prooflayer/scanner-core';
 import { AssessmentType, Confidence, FindingStatus, Severity } from '@prooflayer/shared';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { downloadArtifactBytes } from './artifact-loader.js';
+import { deleteUploadArtifact, downloadArtifactBytes } from './artifact-loader.js';
 
 export interface ScanJobPayload {
   scanId: string;
@@ -163,12 +164,10 @@ export async function processScanJob(payload: ScanJobPayload): Promise<void> {
         const bytes = await downloadArtifactBytes(scan.artifactKey);
         const zipPath = join(workspace.rootDir, 'input.zip');
         await writeFile(zipPath, bytes, { mode: 0o600 });
-        const extractStats = await extractZipSafely(zipPath, workspace.sourceDir, {
-          maxCompressedBytes: Number(process.env.MAX_UPLOAD_SIZE_MB ?? 50) * 1024 * 1024,
-          maxUncompressedBytes: Number(process.env.MAX_ARCHIVE_UNCOMPRESSED_MB ?? 200) * 1024 * 1024,
-          maxFiles: Number(process.env.MAX_ARCHIVE_FILES ?? 5000),
-          maxDepth: Number(process.env.MAX_ARCHIVE_DEPTH ?? 12),
-        });
+        const extractStats = await extractZipSafely(zipPath, workspace.sourceDir, resolveArchiveLimits());
+        if ((extractStats.unwrappedRoots ?? []).length > 0) {
+          warnings.push(`Normalised nested archive root folder: ${extractStats.unwrappedRoots!.join(' / ')}.`);
+        }
         if (extractStats.skippedEntries.length > 0) {
           warnings.push(`Skipped ${extractStats.skippedEntries.length} vendor/git entries during extraction.`);
         }
@@ -538,6 +537,23 @@ export async function processScanJob(payload: ScanJobPayload): Promise<void> {
     });
   } finally {
     await workspace.cleanup();
+    if (scan.artifactKey) {
+      // Uploaded source archives are ephemeral: remove them from object storage once
+      // the scan is finished so no raw customer code lingers unnecessarily.
+      try {
+        await deleteUploadArtifact(scan.artifactKey);
+        await prisma.scan.update({
+          where: { id: scan.id },
+          data: { artifactDeletedAt: new Date() },
+        });
+      } catch (cleanupErr) {
+        warnings.push(`Could not delete uploaded archive: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`);
+        await prisma.scan.update({
+          where: { id: scan.id },
+          data: { warnings },
+        }).catch(() => undefined);
+      }
+    }
   }
 }
 

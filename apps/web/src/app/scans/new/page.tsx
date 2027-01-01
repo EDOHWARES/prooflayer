@@ -374,6 +374,12 @@ function NewScanContent() {
       let artifactKey: string | undefined;
       if (tab === 'ZIP_UPLOAD') {
         if (!zipFile) throw new Error('Select a .zip archive to upload.');
+        if (!zipFile.name.toLowerCase().endsWith('.zip')) {
+          throw new Error('Only .zip archives are supported.');
+        }
+        if (zipFile.size > 50 * 1024 * 1024) {
+          throw new Error('Archive exceeds the 50MB upload limit.');
+        }
         const form = new FormData();
         form.append('file', zipFile);
         const token = getStoredToken();
@@ -934,7 +940,8 @@ function NewScanContent() {
           <h2 className="font-heading text-base font-semibold text-pl-text">Source-Code Scan via ZIP Archive</h2>
           <p className="text-xs text-pl-muted">
             Archives are verified for ZIP magic bytes, compressed/uncompressed size limits, path traversal, and symlinks
-            before entering isolated cloud storage and worker inspection.
+            before entering isolated storage and worker inspection. A single wrapper folder (for example, a GitHub or
+            macOS style download) is unwrapped automatically so all five source scanners inspect your real project root.
           </p>
           <div>
             <label htmlFor="zip-input" className="mb-1.5 block text-xs font-medium text-pl-muted">
@@ -948,6 +955,11 @@ function NewScanContent() {
               onChange={(e) => setZipFile(e.target.files?.[0] ?? null)}
               className="pl-input"
             />
+            {zipFile && (
+              <p className="mt-1.5 font-mono text-[11px] text-pl-faint">
+                {zipFile.name} · {(zipFile.size / 1024 / 1024).toFixed(2)} MB
+              </p>
+            )}
           </div>
           <button type="submit" disabled={submitting} className="pl-btn-primary px-5 py-2.5 text-sm">
             {submitting ? 'Uploading & queuing...' : 'Upload ZIP & start scan'}
