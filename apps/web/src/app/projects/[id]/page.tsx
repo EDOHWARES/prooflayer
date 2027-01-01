@@ -7,6 +7,7 @@ import { ArrowLeft, Plus } from 'lucide-react';
 import { DashboardShell } from '@/components/layout/DashboardShell';
 import { ScanStatusBadge } from '@/components/ui/Badges';
 import { DetectedStack, DetectedStackPanel } from '@/components/ui/DetectedStackPanel';
+import { ProjectSecurityHistory, type ProjectSecurityHistoryData } from '@/components/ui/ProjectSecurityHistory';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { apiFetch } from '@/lib/api';
 
@@ -36,6 +37,7 @@ export default function ProjectDetailPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
   const [project, setProject] = useState<ProjectDetail | null>(null);
+  const [history, setHistory] = useState<ProjectSecurityHistoryData | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [name, setName] = useState('');
@@ -47,9 +49,13 @@ export default function ProjectDetailPage() {
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   useEffect(() => {
-    apiFetch<{ project: ProjectDetail }>(`/api/projects/${params.id}`)
-      .then((res) => {
+    Promise.all([
+      apiFetch<{ project: ProjectDetail }>(`/api/projects/${params.id}`),
+      apiFetch<ProjectSecurityHistoryData>(`/api/projects/${params.id}/security-history`).catch(() => null),
+    ])
+      .then(([res, historyRes]) => {
         setProject(res.project);
+        setHistory(historyRes);
         setName(res.project.name);
         setDescription(res.project.description ?? '');
         setRepositoryUrl(res.project.repositoryUrl ?? '');
@@ -122,6 +128,8 @@ export default function ProjectDetailPage() {
             stack={project.detectedStack}
             title="Detected Tech Stack (updated after each source scan)"
           />
+
+          {history && <ProjectSecurityHistory history={history} />}
 
           <div className="grid gap-6 lg:grid-cols-12">
             <form onSubmit={handleSave} className="pl-panel space-y-4 p-6 lg:col-span-5">

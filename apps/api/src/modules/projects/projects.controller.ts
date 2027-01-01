@@ -11,6 +11,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { prisma } from '@prooflayer/database';
+import { compareScanSnapshots, type ScanIssueSnapshot } from '@prooflayer/findings';
 import { CreateProjectSchema, UpdateProjectSchema } from '@prooflayer/shared';
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
@@ -91,6 +92,128 @@ export class ProjectsController {
     });
 
     return { project };
+  }
+
+  @Get(':id/security-history')
+  async securityHistory(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
+    const project = await prisma.project.findFirst({
+      where: { id, organizationId: req.auth!.organizationId },
+      select: { id: true, name: true, repositoryUrl: true, defaultBranch: true, detectedStack: true },
+    });
+    if (!project) throw new NotFoundException('Project not found');
+
+    const [scans, issueStatusCounts] = await Promise.all([
+      prisma.scan.findMany({
+        where: { projectId: id, status: 'COMPLETED' },
+        orderBy: { createdAt: 'asc' },
+        select: {
+          id: true,
+          createdAt: true,
+          completedAt: true,
+          sourceType: true,
+          assessmentType: true,
+          branch: true,
+          commitSha: true,
+          postureScore: true,
+          postureGrade: true,
+          warnings: true,
+          aiSummary: true,
+          occurrences: {
+            select: {
+              severity: true,
+              issue: {
+                select: { id: true, fingerprint: true, title: true, severity: true, status: true, category: true },
+              },
+            },
+          },
+        },
+      }),
+      prisma.securityIssue.groupBy({
+        by: ['status'],
+        where: { projectId: id },
+        _count: { _all: true },
+      }),
+    ]);
+
+    const snapshotFor = (scan: (typeof scans)[number]): ScanIssueSnapshot[] =>
+      scan.occurrences.map((o) => ({
+        issueId: o.issue.id,
+        fingerprint: o.issue.fingerprint,
+        title: o.issue.title,
+        severity: o.severity,
+        status: o.issue.status,
+        category: o.issue.category,
+      }));
+
+    const baseline = scans[0] ?? null;
+    const baselineSnapshot = baseline ? snapshotFor(baseline) : [];
+    let previousSnapshot = baselineSnapshot;
+
+    const timeline = scans.map((scan, index) => {
+      const snapshot = snapshotFor(scan);
+      const diff = compareScanSnapshots(previousSnapshot, snapshot);
+      const fromBaseline = compareScanSnapshots(baselineSnapshot, snapshot);
+      const previous = index > 0 ? scans[index - 1]! : null;
+      const aiSummary = scan.aiSummary as { verifiedFixedOnRescan?: number } | null;
+
+      const entry = {
+        id: scan.id,
+        createdAt: scan.createdAt,
+        completedAt: scan.completedAt,
+        sourceType: scan.sourceType,
+        assessmentType: scan.assessmentType,
+        branch: scan.branch,
+        commitSha: scan.commitSha,
+        postureScore: scan.postureScore,
+        postureGrade: scan.postureGrade,
+        scoreDeltaFromPrevious:
+          scan.postureScore !== null && previous?.postureScore !== null && previous?.postureScore !== undefined
+            ? scan.postureScore - previous.postureScore
+            : null,
+        scoreDeltaFromBaseline:
+          scan.postureScore !== null && baseline?.postureScore !== null && baseline?.postureScore !== undefined
+            ? scan.postureScore - baseline.postureScore
+            : null,
+        findingsCount: snapshot.length,
+        newIssues: diff.newIssues.length,
+        resolvedIssues: diff.resolvedIssues.length,
+        persistentIssues: diff.persistentIssues.length,
+        newIssuesSinceBaseline: fromBaseline.newIssues.length,
+        resolvedIssuesSinceBaseline: fromBaseline.resolvedIssues.length,
+        verifiedFixedOnRescan: aiSummary?.verifiedFixedOnRescan ?? 0,
+        warnings: scan.warnings ?? [],
+      };
+      previousSnapshot = snapshot;
+      return entry;
+    });
+
+    const countByStatus = (status: string) =>
+      issueStatusCounts.find((row) => row.status === status)?._count._all ?? 0;
+    const openIssues =
+      countByStatus('OPEN') + countByStatus('IN_PROGRESS') + countByStatus('FIXED_PENDING_VERIFICATION');
+    const latest = timeline[timeline.length - 1] ?? null;
+
+    return {
+      project,
+      summary: {
+        completedScans: timeline.length,
+        baselineScore: baseline?.postureScore ?? null,
+        baselineGrade: baseline?.postureGrade ?? null,
+        latestScore: latest?.postureScore ?? null,
+        latestGrade: latest?.postureGrade ?? null,
+        bestScore: timeline.reduce<number | null>(
+          (best, entry) => (entry.postureScore === null ? best : Math.max(best ?? 0, entry.postureScore)),
+          null,
+        ),
+        scoreChangeFromBaseline: latest?.scoreDeltaFromBaseline ?? null,
+        verifiedFixedIssues: countByStatus('VERIFIED_FIXED'),
+        pendingVerificationIssues: countByStatus('FIXED_PENDING_VERIFICATION'),
+        activeIssues: openIssues,
+        totalResolvedAcrossScans: timeline.reduce((sum, entry) => sum + entry.resolvedIssues, 0),
+        needsRescan: countByStatus('FIXED_PENDING_VERIFICATION') > 0,
+      },
+      timeline: [...timeline].reverse(),
+    };
   }
 
   @Get(':id')

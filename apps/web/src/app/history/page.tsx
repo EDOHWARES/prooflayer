@@ -32,6 +32,7 @@ interface CompareResponse {
 
 export default function ScanHistoryPage() {
   const [scans, setScans] = useState<ScanRow[]>([]);
+  const [projectFilter, setProjectFilter] = useState('');
   const [baselineId, setBaselineId] = useState('');
   const [currentId, setCurrentId] = useState('');
   const [comparison, setComparison] = useState<CompareResponse | null>(null);
@@ -50,6 +51,9 @@ export default function ScanHistoryPage() {
       })
       .finally(() => setLoading(false));
   }, []);
+
+  const projectIds = Array.from(new Set(scans.map((s) => s.projectId)));
+  const filteredScans = projectFilter ? scans.filter((s) => s.projectId === projectFilter) : scans;
 
   const runCompare = async () => {
     if (!currentId || !baselineId) return;
@@ -74,13 +78,39 @@ export default function ScanHistoryPage() {
 
         {/* Comparison Controls */}
         <div className="pl-panel p-5">
-          <h2 className="font-heading text-sm font-semibold text-pl-text">Compare Scans</h2>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="font-heading text-sm font-semibold text-pl-text">Compare Scans</h2>
+            <div className="flex items-center gap-2">
+              <label className="text-xs text-pl-muted">Project</label>
+              <select
+                value={projectFilter}
+                onChange={(e) => {
+                  setProjectFilter(e.target.value);
+                  setComparison(null);
+                  const scoped = e.target.value ? scans.filter((s) => s.projectId === e.target.value) : scans;
+                  const completed = scoped.filter((s) => s.status === 'COMPLETED');
+                  if (completed.length >= 2) {
+                    setCurrentId(completed[0]!.id);
+                    setBaselineId(completed[1]!.id);
+                  }
+                }}
+                className="pl-input py-1.5 text-xs"
+              >
+                <option value="">All projects</option>
+                {projectIds.map((id) => (
+                  <option key={id} value={id}>
+                    {scans.find((s) => s.projectId === id)?.project.name ?? id}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
           <div className="mt-3 grid gap-3 sm:grid-cols-3">
             <div>
               <label className="mb-1 block text-xs text-pl-muted">Baseline Scan</label>
               <select value={baselineId} onChange={(e) => setBaselineId(e.target.value)} className="pl-input">
                 <option value="">Select baseline...</option>
-                {scans.map((s) => (
+                {filteredScans.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.project.name} · {new Date(s.createdAt).toLocaleString()} ({s.postureScore ?? 'N/A'})
                   </option>
@@ -91,7 +121,7 @@ export default function ScanHistoryPage() {
               <label className="mb-1 block text-xs text-pl-muted">Current Scan</label>
               <select value={currentId} onChange={(e) => setCurrentId(e.target.value)} className="pl-input">
                 <option value="">Select current...</option>
-                {scans.map((s) => (
+                {filteredScans.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.project.name} · {new Date(s.createdAt).toLocaleString()} ({s.postureScore ?? 'N/A'})
                   </option>
@@ -183,7 +213,7 @@ export default function ScanHistoryPage() {
         <div className="pl-panel overflow-x-auto">
           {loading ? (
             <div className="h-40 animate-pulse" />
-          ) : scans.length === 0 ? (
+          ) : filteredScans.length === 0 ? (
             <p className="p-8 text-center text-sm text-pl-muted">No scan history yet.</p>
           ) : (
             <table className="w-full text-left text-sm">
@@ -198,7 +228,7 @@ export default function ScanHistoryPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-pl-border">
-                {scans.map((s) => (
+                {filteredScans.map((s) => (
                   <tr key={s.id} className="hover:bg-pl-subtle/40">
                     <td className="px-4 py-3">
                       <Link href={`/scans/${s.id}`} className="font-medium text-pl-text hover:underline">
