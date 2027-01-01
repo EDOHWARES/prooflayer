@@ -6,6 +6,7 @@ import { useParams } from 'next/navigation';
 import { CheckCircle2, Clock3, Download, FileJson, Loader2, Radar, ShieldCheck, Sparkles, StopCircle } from 'lucide-react';
 import { DashboardShell } from '@/components/layout/DashboardShell';
 import { FindingStatusBadge, ScanStatusBadge, SeverityBadge } from '@/components/ui/Badges';
+import { DetectedStack, DetectedStackPanel } from '@/components/ui/DetectedStackPanel';
 import { apiFetch, downloadAuthorizedFile } from '@/lib/api';
 
 interface ScanDetail {
@@ -23,8 +24,8 @@ interface ScanDetail {
   startedAt: string | null;
   completedAt: string | null;
   createdAt: string;
-  detectedStack: { languages?: string[]; frameworks?: string[] } | null;
-  project: { id: string; name: string; repositoryUrl: string | null };
+  detectedStack: DetectedStack | null;
+  project: { id: string; name: string; repositoryUrl: string | null; detectedStack: DetectedStack | null };
   target: { id: string; url: string; label: string } | null;
   scannerExecutions: Array<{
     id: string;
@@ -407,6 +408,11 @@ export default function ScanDetailPage() {
               )}
             </div>
           </div>
+
+          <DetectedStackPanel
+            stack={scan.detectedStack ?? scan.project.detectedStack}
+            title="Detected Tech Stack"
+          />
 
           {/* Scanner Execution Summary */}
           <div className="pl-panel overflow-x-auto">

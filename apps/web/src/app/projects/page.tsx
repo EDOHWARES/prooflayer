@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { FolderGit2, Plus, Trash2 } from 'lucide-react';
 import { DashboardShell } from '@/components/layout/DashboardShell';
 import { ScanStatusBadge } from '@/components/ui/Badges';
+import { DetectedStack, DetectedStackPanel } from '@/components/ui/DetectedStackPanel';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { apiFetch } from '@/lib/api';
 
@@ -17,6 +18,7 @@ interface ProjectItem {
   defaultBranch: string;
   retentionDays: number;
   isDemo: boolean;
+  detectedStack: DetectedStack | null;
   _count: { scans: number; securityIssues: number };
   scans: Array<{ id: string; status: string; postureScore: number | null; postureGrade: string | null }>;
 }
@@ -220,6 +222,7 @@ export default function ProjectsPage() {
                           </span>
                         )}
                         {p.description && <p className="mt-0.5 max-w-xs truncate text-xs text-pl-faint">{p.description}</p>}
+                        <DetectedStackPanel stack={p.detectedStack} compact />
                       </td>
                       <td className="px-5 py-3.5 font-mono text-xs text-pl-muted">
                         {p.repositoryUrl || p.liveUrl || 'ZIP / CLI upload'}

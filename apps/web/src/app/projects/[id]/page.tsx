@@ -6,6 +6,7 @@ import { useParams, useRouter } from 'next/navigation';
 import { ArrowLeft, Plus } from 'lucide-react';
 import { DashboardShell } from '@/components/layout/DashboardShell';
 import { ScanStatusBadge } from '@/components/ui/Badges';
+import { DetectedStack, DetectedStackPanel } from '@/components/ui/DetectedStackPanel';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { apiFetch } from '@/lib/api';
 
@@ -17,7 +18,7 @@ interface ProjectDetail {
   defaultBranch: string;
   liveUrl: string | null;
   retentionDays: number;
-  detectedStack: { languages?: string[]; frameworks?: string[]; packageManagers?: string[]; infrastructure?: string[] } | null;
+  detectedStack: DetectedStack | null;
   scans: Array<{
     id: string;
     status: string;
@@ -117,21 +118,10 @@ export default function ProjectDetailPage() {
             </div>
           </div>
 
-          {project.detectedStack && (
-            <div className="pl-panel flex flex-wrap items-center gap-2 p-4">
-              <span className="mr-2 font-mono text-xs text-pl-faint">Detected Stack:</span>
-              {[
-                ...(project.detectedStack.languages ?? []),
-                ...(project.detectedStack.frameworks ?? []),
-                ...(project.detectedStack.packageManagers ?? []),
-                ...(project.detectedStack.infrastructure ?? []),
-              ].map((tag) => (
-                <span key={tag} className="rounded border border-pl-border bg-pl-subtle px-2 py-0.5 font-mono text-xs text-pl-text">
-                  {tag}
-                </span>
-              ))}
-            </div>
-          )}
+          <DetectedStackPanel
+            stack={project.detectedStack}
+            title="Detected Tech Stack (updated after each source scan)"
+          />
 
           <div className="grid gap-6 lg:grid-cols-12">
             <form onSubmit={handleSave} className="pl-panel space-y-4 p-6 lg:col-span-5">

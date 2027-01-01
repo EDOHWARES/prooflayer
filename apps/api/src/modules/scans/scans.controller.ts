@@ -260,7 +260,7 @@ export class ScansController {
     const scan = await prisma.scan.findFirst({
       where: { id, project: { organizationId: req.auth!.organizationId } },
       include: {
-        project: { select: { id: true, name: true, repositoryUrl: true, liveUrl: true } },
+        project: { select: { id: true, name: true, repositoryUrl: true, liveUrl: true, detectedStack: true } },
         target: true,
         assessments: true,
         scannerExecutions: { orderBy: { executedAt: 'asc' } },

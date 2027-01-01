@@ -149,6 +149,72 @@ describe('@prooflayer/scanner-core', () => {
     }
   });
 
+  it('detects multiple languages and frameworks from extensions and manifests', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'pl-stack-'));
+    try {
+      const zipPath = join(workDir, 'polyglot.zip');
+      const destDir = join(workDir, 'extracted');
+      await buildTestZip(zipPath, [
+        { name: 'package.json', content: JSON.stringify({ dependencies: { next: '15.0.0', react: '19.0.0', prisma: '6.0.0' }, devDependencies: { typescript: '5.7.0', tailwindcss: '3.4.0' }, packageManager: 'pnpm@9.1.4' }) },
+        { name: 'pnpm-lock.yaml', content: 'lockfileVersion: 9.0' },
+        { name: 'src/app.tsx', content: 'export default function App() { return null; }' },
+        { name: 'api/requirements.txt', content: 'django==5.0\npsycopg2-binary==2.9\n' },
+        { name: 'api/manage.py', content: 'print("django")' },
+        { name: 'go/go.mod', content: 'module example.com/app\nrequire github.com/gin-gonic/gin v1.9.1\n' },
+        { name: 'go/server.go', content: 'package main' },
+        { name: 'java/pom.xml', content: '<project><dependencies><dependency><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>' },
+        { name: 'java/Main.java', content: 'class Main {}' },
+        { name: 'php/composer.json', content: '{"require":{"laravel/framework":"^11.0"}}' },
+        { name: 'php/index.php', content: '<?php' },
+        { name: 'ruby/Gemfile', content: "gem 'rails', '~> 7.1'\n" },
+        { name: 'ruby/app.rb', content: 'puts 1' },
+        { name: 'dotnet/App.csproj', content: '<Project><ItemGroup><PackageReference Include="Microsoft.AspNetCore.App" /></ItemGroup></Project>' },
+        { name: 'dotnet/Program.cs', content: 'class Program {}' },
+        { name: 'mobile/pubspec.yaml', content: 'name: app\ndependencies:\n  flutter:\n    sdk: flutter\n' },
+        { name: 'mobile/main.dart', content: 'void main() {}' },
+        { name: 'node_modules/huge/fake.js', content: 'ignored' },
+        { name: 'Dockerfile', content: 'FROM node:22-alpine' },
+        { name: '.github/workflows/ci.yml', content: 'name: CI' },
+      ]);
+      await extractZipSafely(zipPath, destDir);
+
+      const stack = await detectTechStack(destDir);
+      expect(stack.languages).toEqual(
+        expect.arrayContaining([
+          'TypeScript',
+          'Python',
+          'Go',
+          'Java',
+          'PHP',
+          'Ruby',
+          'C#',
+          'Dart',
+        ]),
+      );
+      expect(stack.frameworks).toEqual(
+        expect.arrayContaining([
+          'Next.js',
+          'React',
+          'Prisma',
+          'Tailwind CSS',
+          'Django',
+          'Gin',
+          'Spring Boot',
+          'Laravel',
+          'Ruby on Rails',
+          'ASP.NET Core',
+          'Flutter',
+        ]),
+      );
+      expect(stack.packageManagers).toEqual(expect.arrayContaining(['pnpm', 'pip', 'Composer', 'Bundler', 'Maven', 'NuGet', 'pub']));
+      expect(stack.infrastructure).toEqual(expect.arrayContaining(['Docker', 'GitHub Actions']));
+      expect(stack.hasLockfile).toBe(true);
+      expect(stack.fileCount).toBeGreaterThan(0);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
   it('only accepts server-generated upload artifact keys', () => {
     expect(parseUploadArtifactKey('uploads/org_123/1767240000000-abcdef123456.zip')).toEqual({
       organizationId: 'org_123',
